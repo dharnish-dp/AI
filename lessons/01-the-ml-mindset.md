@@ -343,6 +343,8 @@ sign of overfitting.
 
 Do these NOW. Reading is not enough — top 1% engineers have muscle memory from building.
 
+Skill: [Sklearning](/skills/sklearning.md)
+
 ### Task 1 — Your First ML Model in 15 Lines (Run This Right Now)
 
 ```python
