@@ -36,6 +36,33 @@ manually thought of.
 
 ---
 
+## How the Next Three Lessons Connect to This One
+
+Before you touch any math, know exactly why you're learning it. Every "abstract" math
+concept in Lessons 02–04 maps directly onto something you just read above:
+
+```
+"Data + Output → Rules"           needs a way to REPRESENT data numerically
+                                   → Lesson 02 (Linear Algebra): every house, email,
+                                     or image becomes a VECTOR of numbers.
+
+"Adjust parameters slightly       needs a way to know WHICH DIRECTION to adjust
+ to be less wrong"                 → Lesson 03 (Calculus): the GRADIENT tells you
+                                     exactly that — for every single parameter.
+
+"Measure how wrong it was         needs a principled definition of "wrong"
+ (this is loss)"                   → Lesson 04 (Probability): loss functions like
+                                     MSE and cross-entropy come directly from
+                                     probability theory, not guesswork.
+```
+
+So when Lesson 02 spends pages on dot products, remember: a model's prediction
+*is* a dot product. When Lesson 03 spends pages on derivatives, remember: training
+*is* gradient descent. The math isn't a prerequisite hoop to jump through — it's a
+literal description of what's happening inside `model.fit()`.
+
+---
+
 ## The ML Insight
 
 What if instead of you writing the rules, you showed the computer thousands of

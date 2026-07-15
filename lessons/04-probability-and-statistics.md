@@ -247,6 +247,84 @@ Saying "90% sure it's spam" when it's not spam is much worse than saying "50% su
 
 ---
 
+## Softmax — Cross-Entropy for More Than Two Classes
+
+Everything above used binary cross-entropy (spam / not spam). Most real classifiers
+predict among many classes (cat / dog / bird / ...), and that requires two pieces:
+
+**Softmax** turns a vector of raw model outputs ("logits") into a valid categorical
+probability distribution — every value between 0 and 1, summing to 1.
+
+```python
+import numpy as np
+
+def softmax(logits):
+    """Convert raw scores into probabilities that sum to 1."""
+    exp_logits = np.exp(logits - np.max(logits))   # subtract max for numerical stability
+    return exp_logits / exp_logits.sum()
+
+logits = np.array([2.0, 1.0, 0.1])     # raw, unnormalized model output for [cat, dog, bird]
+probs = softmax(logits)
+print(probs)              # [0.659, 0.242, 0.099] — sums to 1.0
+```
+
+**Multi-class cross-entropy** then just measures -log(probability assigned to the
+*correct* class):
+
+```python
+def categorical_cross_entropy(true_class_index, probs):
+    return -np.log(probs[true_class_index])
+
+# True label is "cat" (index 0)
+print(categorical_cross_entropy(0, probs))   # -log(0.659) ≈ 0.417 — model was right and fairly confident
+```
+
+This is what's actually running inside `nn.CrossEntropyLoss()` in PyTorch and the
+final layer of virtually every image/text classifier you'll build. Softmax + argmax
+is also how a language model picks its next token: logits over the entire
+vocabulary → softmax → a probability distribution over every possible next word.
+
+---
+
+## Entropy and KL Divergence — What Cross-Entropy Is *Really* Measuring
+
+Cross-entropy has a name for a reason: it comes from **information theory**, and
+seeing where it comes from makes the loss function feel far less arbitrary.
+
+```
+ENTROPY of a distribution P — the average "surprise" of outcomes drawn from P:
+  H(P) = -Σ P(x) log P(x)
+
+  A fair coin (P=0.5/0.5) has HIGH entropy — every outcome is equally surprising.
+  A coin that's 99% heads has LOW entropy — you're rarely surprised.
+```
+
+```
+CROSS-ENTROPY between the true distribution P and your model's guess Q:
+  H(P, Q) = -Σ P(x) log Q(x)
+
+  This is exactly the loss function you've been computing above, where P is the
+  true label (e.g. [1, 0, 0] for "definitely a cat") and Q is your model's
+  predicted probabilities.
+```
+
+```
+KL DIVERGENCE — how much "extra surprise" you pay for using Q instead of the true P:
+  KL(P || Q) = H(P, Q) - H(P)
+
+  Since the true labels P are fixed (not learned), H(P) is a constant during
+  training. Minimizing cross-entropy H(P, Q) is therefore IDENTICAL to minimizing
+  KL(P || Q) — you are literally training your model to make its predicted
+  distribution match reality as closely as possible.
+```
+
+**Why this matters beyond this lesson:** KL divergence reappears constantly later
+in this course — it's the core loss term in variational autoencoders, a key
+ingredient in RLHF fine-tuning for LLMs (Lesson 24), and the reason "distillation"
+(training a small model to mimic a big one) works at all.
+
+---
+
 ## Key Statistical Concepts for ML
 
 ### Mean and Variance
@@ -294,6 +372,18 @@ z = (x - x.mean()) / x.std()
 very different scales (sqft ≈ 1500, bedrooms ≈ 3), gradients point in elongated
 directions, and learning is slow. After standardization, gradients are well-behaved.
 
+**Variance shows up again inside the model, not just the input data.** Two places
+you'll meet it later in this course:
+- **Weight initialization** (Lesson 12): weights are initialized as random draws
+  from a distribution with a carefully chosen variance (e.g. Xavier/He
+  initialization) — too high and activations explode through layers, too low and
+  they vanish, tying straight back to the vanishing/exploding gradient problem
+  from Lesson 03.
+- **Batch normalization** (used throughout deep learning): literally computes the
+  mean and variance of activations *inside* the network, per batch, and
+  re-standardizes them — the same z-score operation you just did on raw features,
+  applied between layers to keep training stable.
+
 ---
 
 ## The Expected Value
@@ -325,7 +415,9 @@ of the expected loss over the true data distribution.
 - Maximum likelihood: find parameters that make data most probable
 - MSE = MLE under Gaussian noise assumption
 - Cross-entropy = MLE under categorical distribution assumption
-- Feature standardization = critical preprocessing step for gradient descent
+- Softmax turns raw model outputs into a probability distribution for multi-class problems
+- Cross-entropy = KL divergence (+ a constant) between the true and predicted distributions — this is *why* it's the right loss, not an arbitrary choice
+- Feature standardization = critical preprocessing step for gradient descent; the same variance idea reappears in weight init and batch norm
 
 ---
 

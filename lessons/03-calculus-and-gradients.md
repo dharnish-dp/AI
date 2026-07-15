@@ -199,6 +199,93 @@ This chaining of derivatives is **backpropagation**.
 PyTorch/TensorFlow compute this automatically via **automatic differentiation**.
 You don't do it by hand. But understanding it means you know why training works.
 
+> **Don't over-simplify this:** the diagram above draws one straight chain, which
+> is accurate for a single neuron feeding a single neuron. But a real layer has
+> *many* neurons, and a single early weight usually influences the loss through
+> **multiple downstream paths at once** — it feeds several hidden neurons, each of
+> which feeds several output paths. The real rule (the **multivariate chain rule**)
+> says: **sum the contribution over every path.**
+> ```
+> ∂L/∂w₁ = Σ (over every path p from w₁ to L)  [product of derivatives along path p]
+> ```
+> This is exactly why `loss.backward()` has to walk the *entire* computation graph
+> instead of just one line of neurons — and why a weight can get a large gradient
+> even if any single path through the network is weak, simply because many small
+> contributions add up.
+
+### A Full Worked Example — Forward Pass, Then Backward Pass, By Hand
+
+This ties directly into the mini network from Lesson 02. One input feature `x`,
+one hidden neuron with ReLU, one output, and mean-squared-error loss against a
+target `y = 1.0`.
+
+```
+FORWARD PASS
+  x = 2.0                        (input)
+  w1 = 0.5, b1 = 0.0             (hidden layer params)
+  z1 = w1*x + b1 = 1.0           (pre-activation)
+  h  = ReLU(z1) = max(0, z1) = 1.0   (hidden activation)
+  w2 = 0.8, b2 = 0.0             (output layer params)
+  y_pred = w2*h + b2 = 0.8       (prediction)
+  L = (y_pred - y)^2 = (0.8 - 1.0)^2 = 0.04   (squared error loss)
+
+BACKWARD PASS — apply the chain rule, one step at a time
+  ∂L/∂y_pred = 2*(y_pred - y) = 2*(0.8-1.0) = -0.4
+
+  ∂y_pred/∂w2 = h = 1.0
+  ∂L/∂w2 = ∂L/∂y_pred * ∂y_pred/∂w2 = -0.4 * 1.0 = -0.4
+
+  ∂y_pred/∂h = w2 = 0.8
+  ∂L/∂h = ∂L/∂y_pred * ∂y_pred/∂h = -0.4 * 0.8 = -0.32
+
+  ∂h/∂z1 = 1  (since z1 > 0, ReLU's derivative is 1 here — it would be 0 if z1 < 0)
+  ∂L/∂z1 = ∂L/∂h * ∂h/∂z1 = -0.32 * 1 = -0.32
+
+  ∂z1/∂w1 = x = 2.0
+  ∂L/∂w1 = ∂L/∂z1 * ∂z1/∂w1 = -0.32 * 2.0 = -0.64
+
+UPDATE (learning rate = 0.1)
+  w1 ← w1 - 0.1 * (-0.64) = 0.5 + 0.064 = 0.564
+  w2 ← w2 - 0.1 * (-0.4)  = 0.8 + 0.04  = 0.840
+```
+
+Notice `∂L/∂w1` (-0.64) is *larger in magnitude* than `∂L/∂w2` (-0.4) even though
+`w1` is "further away" from the loss — because the chain rule multiplies by `x=2.0`
+along the way. Gradients aren't about distance from the output; they're about how
+much every step in the chain amplifies or shrinks the signal. Verify this in code:
+
+```python
+import torch
+x = torch.tensor(2.0)
+y = torch.tensor(1.0)
+w1 = torch.tensor(0.5, requires_grad=True)
+w2 = torch.tensor(0.8, requires_grad=True)
+
+z1 = w1 * x
+h = torch.relu(z1)
+y_pred = w2 * h
+loss = (y_pred - y) ** 2
+loss.backward()
+
+print(w1.grad, w2.grad)   # tensor(-0.6400) tensor(-0.4000) — matches the hand calculation
+```
+
+### Loss Landscapes Aren't Simple Bowls
+
+The 2D bowl pictures earlier in this lesson are useful for intuition, but a real
+model has millions of weights — its loss surface lives in millions of dimensions.
+A few things change at that scale:
+
+- **Saddle points are far more common than true local minima.** In high dimensions,
+  a point that's a minimum along *every* direction simultaneously is statistically
+  rare. Most "stuck" points are saddles — flat in some directions, sloped in others.
+- **This is actually good news.** Plain gradient descent can stall at a saddle, but
+  the *noise* in stochastic gradient descent (using random mini-batches instead of
+  the full dataset) tends to knock the optimizer off saddle points and keep it moving.
+- **You rarely need the global minimum.** In practice, many different "good enough"
+  low-loss regions generalize similarly well. The goal of training isn't to find
+  *the* minimum — it's to find *a* minimum that predicts well on new data.
+
 ---
 
 ## Automatic Differentiation — PyTorch's autograd
@@ -287,7 +374,9 @@ Low  |∂L/∂w| → this weight barely matters → small update
 - Gradient points uphill → go downhill by subtracting gradient
 - Gradient descent: w ← w - α∇L is the update rule behind ALL ML training
 - Chain rule: gradient flows backwards through composed functions → backpropagation
+- Real networks branch, so gradients sum over every path from a weight to the loss (multivariate chain rule) — not a single straight chain
 - PyTorch autograd computes all gradients automatically via `loss.backward()`
+- High-dimensional loss surfaces are full of saddle points, not clean bowls — SGD's noise helps escape them
 
 ---
 

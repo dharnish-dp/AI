@@ -86,6 +86,34 @@ A house with features [1500 sqft, 3 bedrooms, 15 years old] is a point in 3D spa
 A document with 50,000 word counts is a point in 50,000-dimensional space.
 **Every data point is a vector. Every vector is a point in space.**
 
+### Where Vectors Actually Show Up in ML Systems
+
+This isn't a metaphor you'll use once and forget — it's the literal data structure
+underneath every model you'll build:
+
+```
+FEATURE VECTOR   — one row of your dataset
+                   [1500, 3, 15]  →  one house, three numbers describing it
+
+WEIGHT VECTOR    — the model's learned "opinion" about each feature
+                   [187.4, 45213, -1200]  →  "$187 per sqft, $45k per bedroom, -$1200 per year of age"
+
+EMBEDDING VECTOR — a word, image, or user compressed into a point in space
+                   "king" → [0.21, -0.88, 0.43, ...]  (300–4096 numbers, depending on the model)
+                   Words/images with similar meaning end up as NEARBY points.
+
+GRADIENT VECTOR  — one number per weight, telling you how to adjust it
+                   [∂L/∂w1, ∂L/∂w2, ∂L/∂w3]  →  covered in Lesson 03
+
+ACTIVATION VECTOR — what a neural network "sees" at each layer
+                   layer_output = [2.1, 0.0, 0.9, 4.4, ...]  →  covered in Lesson 12
+```
+
+Once you see this, a huge amount of ML jargon collapses into one idea: **most of
+machine learning is manipulating vectors of numbers with linear algebra, over and
+over, at every layer.** "Embedding a word" and "extracting features from a house
+listing" are the same operation: turning something real into a vector.
+
 ### As a Direction and Magnitude
 A vector also has:
 - **Direction** — which way it points
@@ -192,6 +220,49 @@ predictions = X @ w             # 1000 predictions in one operation
 
 **Matrix multiplication = batch prediction. Every forward pass in a neural network
 is fundamentally matrix multiplication.**
+
+### Watch a Tiny Neural Network Forward Pass, By Hand
+
+This is the single most important bridge from "linear algebra" to "neural network."
+A 2-input, 2-hidden-unit, 1-output network is *nothing but* two matrix multiplications
+with a non-linearity squeezed between them.
+
+```python
+import numpy as np
+
+x = np.array([1.0, 2.0])              # one sample, 2 features, shape (2,)
+
+W1 = np.array([[0.5, -0.3],           # hidden layer weights, shape (2, 2)
+               [0.8,  0.1]])
+b1 = np.array([0.0, 0.0])             # hidden layer bias, shape (2,)
+
+# LAYER 1: linear step (matrix @ vector) + bias
+z1 = W1 @ x + b1                      # [0.5*1 + -0.3*2, 0.8*1 + 0.1*2] = [-0.1, 1.0]
+
+# non-linearity (ReLU): negative values become 0
+h1 = np.maximum(0, z1)                # [0.0, 1.0]   ← this is what makes it a "neural" net
+
+W2 = np.array([0.4, -0.6])            # output layer weights, shape (2,)
+b2 = 0.1
+
+# LAYER 2: another dot product
+y_pred = np.dot(W2, h1) + b2          # 0.4*0.0 + -0.6*1.0 + 0.1 = -0.5
+
+print("hidden activations:", h1)      # [0.0, 1.0]
+print("prediction:", y_pred)          # -0.5
+```
+
+That's it. That's a forward pass. "Deep learning" just stacks more of this:
+`x → (W,b) → non-linearity → (W,b) → non-linearity → ... → prediction`.
+A 175-billion-parameter model does exactly this, thousands of times per second,
+just with much bigger matrices. **There is no hidden magic step — it's dot products,
+matrix multiplies, and a non-linearity, repeated.**
+
+> **Common misconception:** the dot product isn't an abstract "multiply and add."
+> In an ML model it's a **weighted vote** — each feature casts a vote (its value),
+> scaled by how much the model has learned to trust that feature (its weight), and
+> the votes are summed. `np.dot(weights, features)` *is* "how much does the evidence
+> add up to."
 
 ---
 
@@ -321,8 +392,10 @@ a[mask]                         # select elements where True
 ## Summary
 
 - Scalar → Vector → Matrix → Tensor: increasing dimensions
+- Vectors aren't abstract — they're features, weights, embeddings, gradients, and activations, all in the same numerical form
 - Dot product = multiply element-wise, sum = the core operation of linear models
 - Matrix multiply = batch dot products = how neural networks compute
+- A neural network forward pass is just alternating matrix multiplies and non-linearities — no hidden magic
 - Shape tracking is the most important debugging skill
 - Broadcasting removes the need for explicit loops
 
