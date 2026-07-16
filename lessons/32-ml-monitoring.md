@@ -54,6 +54,61 @@ EXAMPLE:
 
 ## Data Drift Detection
 
+### Watch KS Statistic and PSI Get Computed, By Hand
+
+The code below calls `stats.ks_2samp()` and, elsewhere, a PSI helper — don't let
+those be black boxes. Both are simple enough to compute on 5-point samples.
+
+**KS statistic — the biggest gap between two empirical CDFs:**
+
+```
+Reference sample: {1, 2, 3, 4, 5}        Current sample: {3, 4, 5, 6, 7}
+(CDF at x = fraction of the sample that is ≤ x)
+
+  x:          1     2     3     4     5     6     7
+  CDF_ref:   0.2   0.4   0.6   0.8   1.0   1.0   1.0
+  CDF_cur:   0.0   0.0   0.2   0.4   0.6   0.8   1.0
+  |diff|:    0.2   0.4   0.4   0.4   0.4   0.2   0.0
+                         ↑ largest gap = 0.4 = the KS statistic D
+```
+
+`D = 0.4` means: at the point where the two distributions disagree the most,
+40% of one sample sits on one side of a threshold that only 0% (or some other
+gap) of the other sample does. The larger D is, the more the current data has
+visibly shifted away from what the model was trained on — this is the number
+`ks_2samp` returns before it even computes a p-value.
+
+**PSI — how much a feature's bucket proportions shifted:**
+
+```
+Feature bucketed into 2 ranges. Compare training-time % vs. this week's %:
+
+  Bucket    ref%    cur%    ln(cur%/ref%)
+  Low       0.50    0.30    ln(0.30/0.50) = ln(0.60) = -0.511
+  High      0.50    0.70    ln(0.70/0.50) = ln(1.40) = +0.336
+
+PSI = Σ (cur% - ref%) × ln(cur%/ref%)
+    = (0.30-0.50)×(-0.511) + (0.70-0.50)×(0.336)
+    = (-0.20)×(-0.511)     + (0.20)×(0.336)
+    = 0.102 + 0.067 = 0.169
+
+Interpretation:  PSI < 0.10 → stable   0.10-0.25 → moderate shift   > 0.25 → major shift
+This feature (0.169) has drifted moderately — worth watching, not yet an emergency.
+```
+
+```python
+from scipy import stats
+import numpy as np
+
+ref, cur = [1,2,3,4,5], [3,4,5,6,7]
+D, p = stats.ks_2samp(ref, cur)
+print(f"KS statistic: {D:.3f}")          # 0.400 — matches by hand
+
+def psi(ref_pct, cur_pct):
+    return sum((c - r) * np.log(c / r) for r, c in zip(ref_pct, cur_pct))
+print(f"PSI: {psi([0.5, 0.5], [0.3, 0.7]):.3f}")   # 0.169 — matches by hand
+```
+
 ```python
 from scipy import stats
 import numpy as np

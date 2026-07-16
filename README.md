@@ -11,8 +11,8 @@ Each lesson includes concepts, analogies, math made intuitive, code, and exercis
 Module 1: Mathematical Foundations     (Lessons 01–04)
 Module 2: Classical Machine Learning   (Lessons 05–11)
 Module 3: Deep Learning                (Lessons 12–18)
-Module 4: Transformers & LLMs          (Lessons 19–24)
-Module 5: AI Engineering               (Lessons 25–28)
+Module 4: Transformers & LLMs          (Lessons 19–26)
+Module 5: AI Engineering               (Lessons 27–28)
 Module 6: MLOps & Production           (Lessons 29–34)
 ```
 
@@ -58,17 +58,17 @@ Module 6: MLOps & Production           (Lessons 29–34)
 | [Lesson 19](lessons/19-transformers.md) | Transformers — The Architecture That Changed Everything | ✅ Done |
 | [Lesson 20](lessons/20-pretraining-and-finetuning.md) | Pre-training & Fine-tuning — Transfer Learning | ✅ Done |
 | [Lesson 21](lessons/21-embeddings.md) | Embeddings — How Machines Represent Meaning | ✅ Done |
-| [Lesson 22](lessons/22-prompt-engineering.md) | Prompt Engineering — The New Programming | ✅ Done |
-| [Lesson 23](lessons/23-rag.md) | RAG — Retrieval Augmented Generation | ✅ Done |
-| [Lesson 24](lessons/24-finetuning-llms.md) | Fine-tuning LLMs — LoRA & PEFT | ✅ Done |
+| [Lesson 22](lessons/22-llm-apis.md) | LLM APIs — Claude, OpenAI, Building with Models | ✅ Done |
+| [Lesson 23](lessons/23-vector-databases.md) | Vector Databases — Pinecone, Chroma, pgvector | ✅ Done |
+| [Lesson 24](lessons/24-prompt-engineering.md) | Prompt Engineering — The New Programming | ✅ Done |
+| [Lesson 25](lessons/25-rag.md) | RAG — Retrieval Augmented Generation | ✅ Done |
+| [Lesson 26](lessons/26-finetuning-llms.md) | Fine-tuning LLMs — LoRA & PEFT | ✅ Done |
 
 ## Module 5 — AI Engineering
 
 | Lesson | Topic | Status |
 |--------|-------|--------|
-| [Lesson 25](lessons/25-llm-apis.md) | LLM APIs — Claude, OpenAI, Building with Models | ✅ Done |
-| [Lesson 26](lessons/26-ai-agents.md) | AI Agents — Tool Use, Memory, Planning | ✅ Done |
-| [Lesson 27](lessons/27-vector-databases.md) | Vector Databases — Pinecone, Chroma, pgvector | ✅ Done |
+| [Lesson 27](lessons/27-ai-agents.md) | AI Agents — Tool Use, Memory, Planning | ✅ Done |
 | [Lesson 28](lessons/28-ai-application-frameworks.md) | AI Application Frameworks — LangChain, LlamaIndex | ✅ Done |
 
 ## Module 6 — MLOps & Production

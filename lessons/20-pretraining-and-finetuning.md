@@ -37,6 +37,41 @@ After pre-training, model weights encode:
 
 **This knowledge transfers to downstream tasks** — even without any task-specific training.
 
+### Perplexity — Turning Cross-Entropy Into a Number You Can Feel
+
+Pre-training loss IS the cross-entropy loss from Lesson 04 — averaged over every
+next-token prediction across billions of tokens. But "cross-entropy = 0.71" doesn't
+build intuition on its own. **Perplexity fixes that: `perplexity = exp(average cross-entropy loss)`.**
+
+```
+Model predicts the TRUE next token with these probabilities across 3 tokens:
+  token 1: model gave the correct next word probability 0.8   → cross-entropy = -ln(0.8) = 0.223
+  token 2: model gave the correct next word probability 0.3   → cross-entropy = -ln(0.3) = 1.204
+  token 3: model gave the correct next word probability 0.5   → cross-entropy = -ln(0.5) = 0.693
+
+  average cross-entropy = (0.223 + 1.204 + 0.693) / 3 = 0.707
+  perplexity = exp(0.707) ≈ 2.03
+```
+
+**Why this number is intuitive:** a perplexity of 2.03 means the model is, on
+average, about as "confused" as if it had to choose uniformly at random among
+~2 equally likely next tokens at every step. A perfect model (always predicts
+the true token with probability 1.0) has cross-entropy 0 → perplexity `exp(0)=1`
+— no confusion at all. A model no better than guessing uniformly among a 50,000-word
+vocabulary has perplexity ≈ 50,000. **This is why "GPT-2 has perplexity ~20 on
+this benchmark" is meaningful** — it's a stand-in for "effective number of
+plausible next words the model is choosing between," and it's the standard metric
+for comparing language models on held-out text.
+
+```python
+import numpy as np
+probs = [0.8, 0.3, 0.5]                       # true-next-token probability the model assigned
+cross_entropies = [-np.log(p) for p in probs]
+avg_ce = np.mean(cross_entropies)
+perplexity = np.exp(avg_ce)
+print(f"avg cross-entropy: {avg_ce:.3f}, perplexity: {perplexity:.2f}")   # 0.707, 2.03 — matches by hand
+```
+
 ---
 
 ## The Scaling Laws

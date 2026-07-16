@@ -1,11 +1,11 @@
-# Lesson 22 — Prompt Engineering: The New Programming
+# Lesson 24 — Prompt Engineering: The New Programming
 
 ## Goal
 Master prompt engineering — the craft of getting reliable, high-quality outputs from LLMs.
 This is a real skill: a good prompt can double model performance on a task.
 
 ## Prerequisites
-Lesson 21 — Embeddings
+Lesson 22 — LLM APIs
 
 ## After This Lesson You Will Be Able To
 - Apply the core prompting techniques (few-shot, CoT, structured output)
@@ -293,6 +293,40 @@ response = client.messages.create(
     # temperature=2.0, # very creative/random (often incoherent for structured tasks)
     messages=[{"role": "user", "content": prompt}]
 )
+```
+
+### Temperature Is Just Dividing the Softmax Input — Watch It Reshape a Distribution
+
+This connects straight back to the softmax you saw in Lesson 04. The model always
+produces the same raw logits for "what's the next token" — temperature only changes
+what happens to them *before* softmax: `probs = softmax(logits / T)`.
+
+```
+Same 3 candidate next-tokens, same raw logits [2.0, 1.0, 0.1], three temperatures:
+
+T=0.5 (logits/0.5 = [4.0, 2.0, 0.2]):   probs = [0.864, 0.117, 0.019]  ← sharper, more confident
+T=1.0 (logits unchanged =[2.0, 1.0, 0.1]): probs = [0.659, 0.242, 0.099]  ← the "raw" distribution
+T=2.0 (logits/2.0 = [1.0, 0.5, 0.05]):  probs = [0.502, 0.304, 0.194]  ← flatter, more random
+```
+
+Dividing by a small `T` (< 1) stretches the gaps between logits before they hit the
+exponential in softmax, so the winner dominates even harder — pushed far enough
+(`T → 0`), it converges to always picking the single highest-logit token, i.e.
+deterministic. Dividing by a large `T` (> 1) compresses the gaps, so low-scoring
+tokens get a real chance of being sampled — more "creative," more varied, occasionally
+incoherent. It's the exact same softmax formula from Lesson 04, with one extra
+division baked in before the exponentials.
+
+```python
+import numpy as np
+def softmax_with_temp(logits, T):
+    scaled = np.array(logits) / T
+    exp = np.exp(scaled - scaled.max())
+    return exp / exp.sum()
+
+for T in [0.5, 1.0, 2.0]:
+    print(f"T={T}:", softmax_with_temp([2.0, 1.0, 0.1], T).round(3))
+    # T=0.5: [0.864 0.117 0.019]   T=1.0: [0.659 0.242 0.099]   T=2.0: [0.502 0.304 0.194]
 ```
 
 **When to use which temperature:**

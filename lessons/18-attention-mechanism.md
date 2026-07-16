@@ -116,6 +116,68 @@ print(f"Output shape: {output.shape}")     # (1, 1, 3, 4)
 print(f"Attention weights:\n{attn_weights[0, 0]}")  # 3×3 matrix — each row sums to 1
 ```
 
+### Watch Attention Redistribute Weight, By Hand
+
+The code above ran on `torch.randn` — real numbers in, but you never saw *why*
+"it" ends up carrying "animal"'s information. Let's compute one query by hand,
+using the exact sentence from the top of this lesson: **"The animal ... it"**,
+with toy 2-dimensional Q/K/V vectors (real models use 64–128 dims; the arithmetic
+is identical, just bigger).
+
+```
+Query is "it" asking: "what noun do I refer to?"
+  Q_it     = [1.0, 0.0]
+
+Keys are each token's "here's what I am" descriptor:
+  K_The    = [0.0, 1.0]
+  K_animal = [2.0, 0.0]     ← points the same direction as Q_it → will score high
+  K_it     = [0.2, 0.9]
+
+Values are each token's "here's what I'll hand over if picked":
+  V_The    = [1.0, 0.0]
+  V_animal = [0.0, 3.0]     ← "animal"'s payload
+  V_it     = [0.5, 0.5]
+
+STEP 1 — raw similarity: dot(Q_it, K_j)
+  score_The    = 1.0*0.0 + 0.0*1.0 = 0.0
+  score_animal = 1.0*2.0 + 0.0*0.0 = 2.0    ← highest, as expected
+  score_it     = 1.0*0.2 + 0.0*0.9 = 0.2
+
+STEP 2 — scale by 1/√d_k  (d_k=2, √2≈1.414)
+  [0.0, 1.414, 0.141]
+
+STEP 3 — softmax (exponentiate, normalize)
+  exp:     [1.00, 4.11, 1.15]      sum = 6.26
+  weights: [0.16, 0.66, 0.18]      ← "it" now attends 66% to "animal"
+
+STEP 4 — weighted sum of Values
+  output = 0.16*V_The + 0.66*V_animal + 0.18*V_it
+         = [0.16,0.00] + [0.00,1.97] + [0.09,0.09]
+         = [0.25, 2.06]
+```
+
+Look at that output vector: `[0.25, 2.06]`. Its second component (2.06) comes
+almost entirely from `V_animal`'s `3.0`. **"it"'s new representation now mostly
+*contains* "animal"'s information**, scaled down by attention weight — because
+softmax handed 66% of the vote to the token whose Key pointed in the same
+direction as the Query. That's the whole mechanism, in four arithmetic steps,
+with nothing hidden inside a library call.
+
+```python
+import torch, torch.nn.functional as F, math
+
+Q = torch.tensor([1.0, 0.0])
+K = torch.tensor([[0.0, 1.0], [2.0, 0.0], [0.2, 0.9]])   # The, animal, it
+V = torch.tensor([[1.0, 0.0], [0.0, 3.0], [0.5, 0.5]])
+
+scores = (K @ Q) / math.sqrt(2)          # tensor([0.0000, 1.4142, 0.1414])
+weights = F.softmax(scores, dim=0)       # tensor([0.160, 0.657, 0.184])
+output = weights @ V                     # tensor([0.252, 2.063])
+print(weights, output)                   # matches the hand calculation above
+```
+
+---
+
 ### Why Divide by √dₖ?
 
 ```

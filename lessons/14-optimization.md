@@ -38,6 +38,37 @@ Problems:
 
 ---
 
+## Convex vs Non-Convex: Why Optimizers Even Need to Be Clever
+
+Linear/logistic regression have **convex** loss surfaces: a single smooth bowl,
+one global minimum, no traps. Plain gradient descent always finds it eventually.
+
+```
+CONVEX (e.g. linear regression MSE)      NON-CONVEX (e.g. any neural network)
+
+      \        /                          \  /\      /\    /
+       \      /                            \/  \    /  \  /\
+        \    /                              ↑    \  /    \/  \
+         \  /                            local min  \/   local min
+          \/                             (not global) ↑
+      one global minimum               saddle point (flat in one direction,
+      any starting point rolls here    sloped in another — gradient descent
+                                        can get stuck here for many steps)
+```
+
+Neural network loss surfaces are **non-convex** by construction — stacking
+non-linearities (ReLU, sigmoid) between linear layers is exactly what breaks the
+single-bowl guarantee. This is *why* this whole lesson exists: plain SGD's fixed
+step size handles a bowl fine, but on a bumpy, saddle-riddled surface with
+different steepness in different directions, it oscillates, stalls, or gets
+trapped. Momentum, RMSProp, and Adam are each a different fix for a different
+failure mode of gradient descent on non-convex terrain — which is exactly what
+you're training on every time you fit a neural network. (See Lesson 03 for why
+saddle points, specifically, are far more common than true local minima once you
+have millions of parameters.)
+
+---
+
 ## Momentum — Smoothing with History
 
 Momentum accumulates past gradients to smooth updates:
@@ -137,6 +168,56 @@ class Adam:
             v_hat = self.v[i] / (1 - self.beta2**self.t)
 
             p -= self.lr * m_hat / (np.sqrt(v_hat) + self.eps)
+```
+
+### Watch Adam Take Two Steps, By Hand
+
+One weight, `w=1.0`, `lr=0.1`, default `β₁=0.9, β₂=0.999, ε=1e-8`.
+Suppose the gradient is `0.6` on step 1 and `0.4` on step 2 (it's shrinking —
+we're getting close, which is exactly when adaptive scaling starts to matter).
+
+```
+STEP 1 (t=1), g=0.6
+  m = 0.9×0 + 0.1×0.6        = 0.0600
+  v = 0.999×0 + 0.001×0.6²   = 0.000360
+
+  bias-corrected:
+  m̂ = 0.0600 / (1 - 0.9¹)   = 0.0600 / 0.1   = 0.600
+  v̂ = 0.000360 / (1 - 0.999¹) = 0.000360/0.001 = 0.360
+
+  update = lr × m̂ / (√v̂ + ε) = 0.1 × 0.600 / (0.600 + ε) = 0.1 × 1.000 = 0.1000
+  w ← 1.0000 - 0.1000 = 0.9000
+
+STEP 2 (t=2), g=0.4
+  m = 0.9×0.0600 + 0.1×0.4      = 0.0940
+  v = 0.999×0.000360 + 0.001×0.4² = 0.0005196
+
+  bias-corrected:
+  m̂ = 0.0940 / (1 - 0.9²)  = 0.0940 / 0.19   = 0.4947
+  v̂ = 0.0005196 / (1 - 0.999²) = 0.0005196/0.001999 = 0.2599
+
+  update = 0.1 × 0.4947 / (√0.2599 + ε) = 0.1 × 0.4947 / 0.5098 = 0.0970
+  w ← 0.9000 - 0.0970 = 0.8030
+```
+
+Look at what just happened without you telling Adam anything: the raw gradient
+*shrank* from 0.6 to 0.4 (a 33% drop), but the actual step size barely changed
+(0.1000 → 0.0970, a 3% drop). That's the `v̂` term acting as a per-parameter
+speed limiter — it "remembers" that this weight has been getting sizeable
+gradients and refuses to let the step collapse just because the latest gradient
+sample happened to be smaller. This is the mechanism, not a metaphor, behind
+"Adam adapts the learning rate per parameter."
+
+```python
+w, m, v = 1.0, 0.0, 0.0
+lr, b1, b2, eps = 0.1, 0.9, 0.999, 1e-8
+for t, g in enumerate([0.6, 0.4], start=1):
+    m = b1*m + (1-b1)*g
+    v = b2*v + (1-b2)*g**2
+    m_hat = m / (1 - b1**t)
+    v_hat = v / (1 - b2**t)
+    w -= lr * m_hat / (v_hat**0.5 + eps)
+    print(f"step {t}: w={w:.4f}")   # step 1: w=0.9000   step 2: w=0.8030 — matches by hand
 ```
 
 ### Why Adam Wins by Default
@@ -294,6 +375,7 @@ FIX:     Regularization, more data, early stopping
 
 ## Summary
 
+- Neural net loss surfaces are non-convex (saddle points, multiple local minima) — that's *why* fancier optimizers exist at all
 - Plain SGD: slow, bouncy, doesn't adapt to parameter scale
 - Momentum: adds velocity to smooth gradient updates
 - RMSProp: adaptive per-parameter learning rates (divide by √avg_sq_grad)

@@ -52,6 +52,49 @@ At a node with 100% class A:
   Gini = 1 - (1.0²) = 0  (pure node — perfect split)
 ```
 
+### Watch a Real Split Get Chosen, By Hand
+
+The 50/50 and 100/0 examples above are the two extremes — real splits land
+somewhere in between, and the tree picks whichever split shrinks Gini the most.
+Ten loan applicants, 3 defaulted ("bad"), 7 paid on time ("good"). Candidate
+split: `income > 50k?`
+
+```
+PARENT NODE (10 samples: 3 bad, 7 good)
+  Gini = 1 - (0.3² + 0.7²) = 1 - (0.09 + 0.49) = 1 - 0.58 = 0.42
+
+Try splitting on "income > 50k":
+
+  LEFT child  (income ≤ 50k, 4 samples: 3 bad, 1 good)
+    Gini = 1 - (0.75² + 0.25²) = 1 - (0.5625 + 0.0625) = 0.375
+
+  RIGHT child (income > 50k, 6 samples: 0 bad, 6 good)
+    Gini = 1 - (0.0² + 1.0²) = 0.000                    ← PERFECTLY PURE
+
+WEIGHTED IMPURITY AFTER THE SPLIT (weight each child by its share of samples):
+  (4/10)×0.375 + (6/10)×0.000 = 0.150 + 0.000 = 0.150
+
+GINI REDUCTION (this is the number the tree actually maximizes):
+  0.42 (before) − 0.150 (after) = 0.27   ← a big, worthwhile split
+```
+
+That `0.27` isn't a vibe — it's the literal number `DecisionTreeClassifier`
+computes for every candidate feature and threshold, every single node, choosing
+whichever one maximizes this reduction. A tree "learning that high income
+predicts repayment" is nothing more than this arithmetic winning against every
+other candidate split at that node.
+
+```python
+def gini(counts):
+    total = sum(counts)
+    return 1 - sum((c/total)**2 for c in counts)
+
+parent = gini([3, 7])                 # 0.42
+left, right = gini([3, 1]), gini([0, 6])   # 0.375, 0.0
+weighted = (4/10)*left + (6/10)*right      # 0.15
+print(f"Gini reduction: {parent - weighted:.3f}")   # 0.270 — matches by hand
+```
+
 **For regression — Variance Reduction:**
 ```
 The best split minimizes variance in each resulting subset.

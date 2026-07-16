@@ -1,11 +1,11 @@
-# Lesson 27 — Vector Databases: Pinecone, Chroma, pgvector
+# Lesson 23 — Vector Databases: Pinecone, Chroma, pgvector
 
 ## Goal
 Understand vector databases — the infrastructure layer that makes semantic search
 and RAG work at scale. Know when to use each option and how to operate them correctly.
 
 ## Prerequisites
-Lesson 21 — Embeddings, Lesson 23 — RAG
+Lesson 21 — Embeddings, Lesson 22 — LLM APIs
 
 ## After This Lesson You Will Be Able To
 - Compare vector database options and choose the right one for your use case
@@ -34,6 +34,50 @@ REGULAR DATABASE FOR NEAREST NEIGHBOR:
 VECTOR DATABASE:
   Uses ANN index (HNSW, IVF, etc.)
   → O(log n) query → milliseconds for 100M+ vectors
+```
+
+---
+
+## What "Similarity" Actually Computes — By Hand
+
+Before any database syntax, ground the three metrics you'll see everywhere
+(`cosine`, `L2`/Euclidean, dot product) on two tiny 3-dimensional "embeddings" —
+the same arithmetic HNSW and pgvector run billions of times per second, just at
+a size you can check with a calculator.
+
+```
+query   = [1.0, 2.0, 0.0]     ("a search about cats")
+doc_A   = [2.0, 4.0, 0.0]     ("an article about cats" — same direction, different length)
+doc_B   = [0.0, 0.0, 3.0]     ("an article about tractors" — unrelated)
+
+COSINE SIMILARITY = dot(a,b) / (‖a‖ × ‖b‖)   — measures ANGLE only, ignores length
+  dot(query, doc_A) = 1×2 + 2×4 + 0×0 = 10
+  ‖query‖ = √(1²+2²+0²) = √5 ≈ 2.236      ‖doc_A‖ = √(2²+4²+0²) = √20 ≈ 4.472
+  cos_sim(query, doc_A) = 10 / (2.236 × 4.472) = 10 / 10.0 = 1.000   ← identical direction!
+
+  dot(query, doc_B) = 1×0 + 2×0 + 0×3 = 0
+  cos_sim(query, doc_B) = 0 / (2.236 × 3.0) = 0.000                  ← completely unrelated
+
+L2 (EUCLIDEAN) DISTANCE = ‖a - b‖   — measures actual straight-line distance
+  L2(query, doc_A) = √((1-2)²+(2-4)²+(0-0)²) = √(1+4+0) = √5 ≈ 2.236
+  L2(query, doc_B) = √((1-0)²+(2-0)²+(0-3)²) = √(1+4+9) = √14 ≈ 3.742
+```
+
+**The important surprise:** `doc_A` scores a *perfect* 1.0 on cosine similarity
+with the query (same direction) despite being twice as far away in raw L2
+distance (2.236, not 0). This is exactly why embedding models are almost always
+paired with **cosine** similarity, not L2 — what matters semantically is the
+*direction* a text embeds to, not the magnitude of its vector. `<=>` in the
+pgvector queries below is this exact cosine formula; `<->` is L2; `<#>` is the
+plain, un-normalized dot product.
+
+```python
+import numpy as np
+query, doc_A, doc_B = np.array([1,2,0]), np.array([2,4,0]), np.array([0,0,3])
+
+cos = lambda a, b: np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b))
+print(cos(query, doc_A), cos(query, doc_B))      # 1.000  0.000 — matches by hand
+print(np.linalg.norm(query - doc_A))              # 2.236 — L2 distance, matches by hand
 ```
 
 ---

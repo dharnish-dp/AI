@@ -1,4 +1,4 @@
-# Lesson 23 — RAG: Retrieval Augmented Generation
+# Lesson 25 — RAG: Retrieval Augmented Generation
 
 ## Goal
 Build production-ready RAG systems. RAG solves the two biggest LLM limitations:
@@ -6,7 +6,7 @@ outdated knowledge and hallucination. It's the most widely deployed LLM architec
 in production today.
 
 ## Prerequisites
-Lessons 21 (Embeddings), 22 (Prompt Engineering)
+Lesson 21 — Embeddings, Lesson 22 — LLM APIs, Lesson 23 — Vector Databases, Lesson 24 — Prompt Engineering
 
 ## After This Lesson You Will Be Able To
 - Build a complete RAG pipeline from scratch

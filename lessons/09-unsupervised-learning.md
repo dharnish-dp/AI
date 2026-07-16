@@ -46,6 +46,36 @@ OBJECTIVE (minimize):
   = "Within-cluster sum of squares" (WCSS / inertia)
 ```
 
+### Watch K-Means Converge, By Hand
+
+Four points, K=2, no library involved — just distance and averaging:
+
+```
+Points:  A=(1,1)  B=(1,2)  C=(8,8)  D=(9,9)
+Initial centers: c1=(1,1)   c2=(9,9)   (picked arbitrarily to start)
+
+ITERATION 1 — assign each point to its nearest center (Euclidean distance):
+  A: dist(A,c1)=0.00   dist(A,c2)=11.31   → assign to c1
+  B: dist(B,c1)=1.00   dist(B,c2)=10.63   → assign to c1
+  C: dist(C,c1)=9.90   dist(C,c2)=1.41    → assign to c2
+  D: dist(D,c1)=11.31  dist(D,c2)=0.00    → assign to c2
+
+  Recompute centers as the MEAN of each group:
+  c1_new = mean(A,B) = ((1+1)/2, (1+2)/2) = (1.0, 1.5)
+  c2_new = mean(C,D) = ((8+9)/2, (8+9)/2) = (8.5, 8.5)
+
+ITERATION 2 — re-check assignments against the new centers:
+  A,B are still closest to c1_new; C,D are still closest to c2_new.
+  Assignments didn't change → CONVERGED.
+
+Final: cluster 1 = {A, B} centered at (1.0, 1.5)
+       cluster 2 = {C, D} centered at (8.5, 8.5)
+       WCSS = (dist(A,c1)² + dist(B,c1)²) + (dist(C,c2)² + dist(D,c2)²) = 0.5 + 1.0 = 1.5
+```
+
+That's the entire algorithm: assign, average, repeat until nothing moves. `KMeans.fit()`
+below does exactly this loop, just for hundreds of points across many dimensions at once.
+
 ```python
 from sklearn.cluster import KMeans
 from sklearn.preprocessing import StandardScaler
@@ -190,6 +220,49 @@ PC1 (most variance): ↗ direction along the elongation
 PC2 (second most):   ↗ direction perpendicular to PC1
 ```
 
+### Where PC1 and PC2 Actually Come From: Eigenvectors of the Covariance Matrix
+
+"Directions of maximum variance" is precise math, not a hand-wave — it's the
+**eigenvectors of the covariance matrix**. Here's the full derivation on four
+tiny points, small enough to do with a calculator.
+
+```
+Data (already centered to mean zero): (-2,-2), (-1,-1), (1,1), (2,2)
+Notice: every point satisfies x = y — they sit exactly on one diagonal line.
+
+STEP 1 — covariance matrix: Cov = (1/(n-1)) · XᵀX
+  Σx_i² = 4+1+1+4 = 10        Σx_i·y_i = 4+1+1+4 = 10        Σy_i² = 4+1+1+4 = 10
+
+  Cov = (1/3) · [[10, 10],      = [[3.33, 3.33],
+                 [10, 10]]         [3.33, 3.33]]
+
+STEP 2 — eigenvalues (solve det(Cov - λI) = 0)
+  For a matrix [[a,a],[a,a]]: eigenvalues are λ₁ = 2a = 6.67 and λ₂ = 0
+
+STEP 3 — eigenvectors (solve (Cov - λI)v = 0 for each λ)
+  λ₁=6.67 → eigenvector v₁ = (1,1)/√2   ← PC1: points exactly along the data's diagonal
+  λ₂=0    → eigenvector v₂ = (1,-1)/√2  ← PC2: perpendicular, ZERO variance this way
+
+STEP 4 — variance explained
+  explained_variance_ratio = λ₁ / (λ₁+λ₂) = 6.67 / 6.67 = 100%
+```
+
+**This is the "aha":** because these four points happen to lie perfectly on a
+line, one eigenvalue is exactly zero — there is *no* information in the PC2
+direction, so PCA can drop it and lose *nothing*. Real datasets are noisier
+(PC2's eigenvalue won't be exactly 0), but the mechanism is identical: PCA
+literally is eigendecomposition of the covariance matrix, and
+`explained_variance_ratio_` in the code below is just `λᵢ / Σλ` computed for you.
+
+```python
+import numpy as np
+X_centered = np.array([[-2,-2], [-1,-1], [1,1], [2,2]])
+cov = np.cov(X_centered.T)                      # matches the hand-computed [[3.33,3.33],[3.33,3.33]]
+eigvals, eigvecs = np.linalg.eig(cov)
+print("eigenvalues:", eigvals)                   # [6.667, 0.0] (order may vary)
+print("eigenvectors:\n", eigvecs)                # columns ≈ [0.707, 0.707] and [-0.707, 0.707]
+```
+
 ### Using PCA
 
 ```python
@@ -285,9 +358,9 @@ print(f"Anomalies detected: {anomaly_mask.sum()}")
 
 ## Summary
 
-- K-Means: partitions into K spherical clusters. Choose K with Elbow + Silhouette.
+- K-Means: partitions into K spherical clusters by repeatedly assigning-then-averaging. Choose K with Elbow + Silhouette.
 - DBSCAN: density-based, finds arbitrary shapes, identifies outliers, no K needed.
-- PCA: linear compression preserving maximum variance. Use for preprocessing + visualization.
+- PCA: literally the eigenvectors of the covariance matrix, ranked by eigenvalue (variance). Use for preprocessing + visualization.
 - t-SNE/UMAP: nonlinear visualization. t-SNE is slow; UMAP is faster and preserves structure.
 - Always standardize features before clustering or PCA.
 

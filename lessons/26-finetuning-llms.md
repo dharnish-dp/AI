@@ -1,11 +1,11 @@
-# Lesson 24 — Fine-tuning LLMs: LoRA & PEFT
+# Lesson 26 — Fine-tuning LLMs: LoRA & PEFT
 
 ## Goal
 Learn to fine-tune large language models efficiently using LoRA — the technique
 that makes LLM fine-tuning accessible without multi-GPU clusters.
 
 ## Prerequisites
-Lesson 20 — Pre-training & Fine-tuning, Lesson 23 — RAG
+Lesson 20 — Pre-training & Fine-tuning, Lesson 25 — RAG
 
 ## After This Lesson You Will Be Able To
 - Explain why full fine-tuning LLMs is impractical for most teams

@@ -55,6 +55,49 @@ optimizer = optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
 Each step: w ← w × (1 - lr × 2λ) - lr × gradient.
 The factor (1 - lr × 2λ) < 1 decays the weight slightly each step → weight decay.
 
+### Watch the Decay Happen — L2 vs. L1, Side by Side
+
+Isolate just the regularization term (pretend the data-driven gradient is momentarily
+zero) and watch three weights of different sizes decay over one step, with `lr=0.1, λ=0.1`:
+
+```
+L2 penalty gradient = 2λw           (proportional to the weight's own size)
+L1 penalty gradient = λ·sign(w)     (a FIXED amount, regardless of size)
+
+               L2 update: w ← w×(1 - lr·2λ) = w×0.98        L1 update: w ← w - lr·λ = w - 0.01
+  w=0.500  →   0.500 × 0.98 = 0.4900                          0.500 - 0.01 = 0.4900
+  w=0.050  →   0.050 × 0.98 = 0.0490                          0.050 - 0.01 = 0.0400
+  w=0.005  →   0.005 × 0.98 = 0.0049                          0.005 - 0.01 = -0.0050 → snapped to 0.0000
+```
+
+Watch what happens to the smallest weight (`0.005`): **L2 shrinks it toward zero but
+never gets there** — it's always some fraction of what it was, forever approaching
+but never touching zero. **L1 subtracts a constant amount every step**, so a weight
+that's already small gets pushed straight through zero — and the optimizer (using a
+proximal/soft-threshold step, which is what `Lasso` actually does under the hood)
+clips it to exactly `0.0` rather than letting it flip sign.
+
+**This single difference is the entire reason L1 produces sparse models and L2
+doesn't.** L2 ("ridge") keeps every feature a little bit, just shrunk. L1 ("lasso")
+deletes features outright — some weights become *exactly* zero, which is why L1 is
+used for automatic feature selection and L2 is used for general-purpose "keep the
+model simple" shrinkage.
+
+```python
+import numpy as np
+from sklearn.linear_model import Ridge, Lasso
+
+X = np.random.randn(200, 20)
+true_w = np.array([5, -3, 0, 0, 0, 2] + [0]*14)   # only 3 features actually matter
+y = X @ true_w + np.random.randn(200) * 0.5
+
+ridge = Ridge(alpha=1.0).fit(X, y)
+lasso = Lasso(alpha=0.1).fit(X, y)
+
+print("Ridge non-zero weights:", np.sum(np.abs(ridge.coef_) > 1e-6))  # 20 — all kept, just shrunk
+print("Lasso non-zero weights:", np.sum(np.abs(lasso.coef_) > 1e-6))  # ~3 — matches true_w's support
+```
+
 ---
 
 ## Dropout — Random Deactivation
@@ -280,7 +323,8 @@ for epoch in range(max_epochs):
 
 ## Summary
 
-- L2 weight decay: penalize large weights → model stays simple
+- L2 weight decay: penalizes large weights proportionally (2λw) → shrinks everything, never hits exact zero
+- L1 (Lasso): penalizes by a constant amount (λ·sign(w)) → pushes unhelpful weights to exactly zero → automatic feature selection
 - Dropout: randomly zero out neurons → forces independent learning → ensemble effect
 - BatchNorm: normalize layer inputs → faster training, implicit regularization
 - LayerNorm: same idea but over features, not batch → used in transformers

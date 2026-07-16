@@ -1,11 +1,11 @@
-# Lesson 25 — LLM APIs: Building with Claude and OpenAI
+# Lesson 22 — LLM APIs: Building with Claude and OpenAI
 
 ## Goal
 Master the LLM APIs — the practical tools for building AI-powered applications.
 Everything from a chatbot to a document processing pipeline uses these APIs.
 
 ## Prerequisites
-Lesson 22 — Prompt Engineering
+Lesson 21 — Embeddings
 
 ## After This Lesson You Will Be Able To
 - Build production-quality LLM-powered applications

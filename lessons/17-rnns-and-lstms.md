@@ -61,6 +61,51 @@ TIME:    t=1              t=2              t=3
 Same Wₓ, Wₕ, b used at every step — that's weight sharing across time.
 ```
 
+### Unroll It With Real Numbers
+
+`hₜ = tanh(Wₓxₜ + Wₕhₜ₋₁ + b)` is easy to nod along to and never actually feel.
+Here it is with a 1-number-per-step input and a 2-number hidden state, computed
+by hand for three time steps — this is *exactly* what the loop in the code below
+is doing, just at a scale you can follow with a calculator.
+
+```
+Wx = [0.5, -0.3]              (maps the scalar input into 2 hidden dims)
+Wh = [[0.1, 0.2],              (2×2 — mixes the previous hidden state into the new one)
+      [-0.1, 0.3]]
+b  = [0.0, 0.0]
+h0 = [0.0, 0.0]                (no memory yet)
+inputs: x1=1.0, x2=0.5, x3=-1.0
+
+t=1:  Wx·x1 + Wh·h0 = [0.500, -0.300] + [0.000, 0.000] = [0.500, -0.300]
+      h1 = tanh([0.500, -0.300]) = [0.462, -0.291]
+
+t=2:  Wx·x2         = [0.250, -0.150]
+      Wh·h1         = [0.1×0.462+0.2×(-0.291), -0.1×0.462+0.3×(-0.291)] = [-0.012, -0.134]
+      sum           = [0.238, -0.284]
+      h2 = tanh([0.238, -0.284]) = [0.233, -0.276]
+
+t=3:  Wx·x3         = [-0.500, 0.300]
+      Wh·h2         = [0.1×0.233+0.2×(-0.276), -0.1×0.233+0.3×(-0.276)] = [-0.032, -0.106]
+      sum           = [-0.532, 0.194]
+      h3 = tanh([-0.532, 0.194]) = [-0.487, 0.191]
+```
+
+Notice `h3` still carries a faint trace of `x1` — it flowed through `Wh` twice
+(once into `h2`, once again into `h3`) and got multiplied down each time. That
+repeated multiplication is precisely the mechanism behind the vanishing-gradient
+problem covered later in this lesson: information (and gradient) from early steps
+shrinks a little more with every additional time step it has to pass through.
+
+```python
+import torch
+Wx = torch.tensor([0.5, -0.3])
+Wh = torch.tensor([[0.1, 0.2], [-0.1, 0.3]])
+h = torch.zeros(2)
+for x in [1.0, 0.5, -1.0]:
+    h = torch.tanh(Wx * x + Wh @ h)
+    print(h)   # h1=[0.462,-0.291]  h2=[0.233,-0.276]  h3=[-0.487, 0.191] — matches by hand
+```
+
 ### PyTorch Implementation
 
 ```python

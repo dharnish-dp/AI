@@ -5,7 +5,7 @@ Understand LangChain and LlamaIndex — the two dominant frameworks for building
 AI applications. Know when to use them and when to build from scratch.
 
 ## Prerequisites
-Lesson 26 — AI Agents, Lesson 27 — Vector Databases
+Lesson 27 — AI Agents, Lesson 23 — Vector Databases
 
 ## After This Lesson You Will Be Able To
 - Build production RAG applications with LlamaIndex

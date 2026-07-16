@@ -169,6 +169,37 @@ X_test_scaled  = scaler.transform(X_test)
 **Tree-based models (RF, XGBoost) do NOT need scaling — they split on thresholds.**
 **Linear models, KNN, SVMs, neural networks DO need scaling.**
 
+### Watch StandardScaler Do Exactly What Lesson 04 Described
+
+This is the z-score from Lesson 04's probability/statistics lesson, applied
+column by column. Nothing new — just the same `(x - mean) / std` formula,
+run once per feature so every column ends up on equal footing.
+
+```
+Raw column "sqft":     [1500, 1800, 2200, 900, 1200]
+  mean = 1520.0    std = 453.4   (computed exactly like Lesson 04's variance section)
+
+Raw column "bedrooms":  [3, 4, 5, 2, 2]
+  mean = 3.2        std = 1.166
+
+After (x - mean) / std, EVERY column has mean≈0, std≈1:
+  sqft_scaled:      [-0.044, 0.618, 1.500, -1.368, -0.706]
+  bedrooms_scaled:  [-0.172, 0.686, 1.544, -1.029, -1.029]
+```
+
+**Why this mattered before you even touch the model:** before scaling, "sqft"
+has values in the thousands and "bedrooms" has values under 10 — a linear model's
+gradient descent would take huge steps in the sqft direction and tiny steps in the
+bedrooms direction (exactly the "elongated bowl" problem from Lesson 03's learning-rate
+section). After scaling, both features contribute on the same numeric footing, and a
+single learning rate works well for both.
+
+```python
+import numpy as np
+sqft = np.array([1500, 1800, 2200, 900, 1200])
+print((sqft - sqft.mean()) / sqft.std())   # [-0.044, 0.618, 1.500, -1.368, -0.706] — matches StandardScaler exactly
+```
+
 ### Log Transformation — For Skewed Features
 
 ```python

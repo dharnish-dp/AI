@@ -1,11 +1,11 @@
-# Lesson 26 — AI Agents: Tool Use, Memory, and Planning
+# Lesson 27 — AI Agents: Tool Use, Memory, and Planning
 
 ## Goal
 Build AI agents that can reason, use tools, remember context, and complete
 multi-step tasks autonomously. Agents are the cutting edge of practical AI.
 
 ## Prerequisites
-Lesson 25 — LLM APIs
+Lesson 22 — LLM APIs, Lesson 24 — Prompt Engineering
 
 ## After This Lesson You Will Be Able To
 - Implement a ReAct agent from scratch
