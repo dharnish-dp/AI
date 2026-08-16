@@ -86,8 +86,35 @@ f(x) = σ(x)     →  f'(x) = σ(x)(1 - σ(x))   (sigmoid, used in NNs)
 f(x) = max(0,x) →  f'(x) = 0 if x<0, 1 if x>0  (ReLU, used in NNs)
 ```
 
-You won't derive these. PyTorch and TensorFlow compute them automatically.
-But you need to *recognize* them when reading code and papers.
+You won't derive these by hand every day, but you should be able to — PyTorch and
+TensorFlow compute them automatically, yet debugging gradient problems means
+understanding exactly where these numbers come from. Two of them deserve a full
+derivation because they explain real training failures later in this lesson.
+
+### Deriving the Sigmoid Derivative (Not Just Asserting It)
+
+```
+σ(x) = 1 / (1 + e^-x)
+```
+
+Differentiate using the chain rule on `(1+e^-x)^-1`:
+```
+σ'(x) = -1·(1+e^-x)^-2 · d/dx(1+e^-x)
+      = -1·(1+e^-x)^-2 · (-e^-x)
+      = e^-x / (1+e^-x)²
+```
+
+Now notice that `1 - σ(x) = 1 - 1/(1+e^-x) = e^-x/(1+e^-x)` (subtract the fractions
+over a common denominator). So:
+```
+σ(x)·(1-σ(x)) = [1/(1+e^-x)] · [e^-x/(1+e^-x)] = e^-x/(1+e^-x)² = σ'(x)
+```
+
+That confirms `σ'(x) = σ(x)(1-σ(x))` exactly — it isn't a coincidence, it falls
+directly out of the quotient rule applied to the definition. Notice the maximum of
+`σ(x)(1-σ(x))` is `0.25` (at `σ(x)=0.5`, i.e. `x=0`), and it shrinks toward 0 as
+`x` moves away from 0 in either direction — this single fact is the root cause of
+vanishing gradients, derived with real overflow/underflow numbers later in this lesson.
 
 ---
 
@@ -156,6 +183,42 @@ The learning rate controls the step size:
 - Too large → overshoot, oscillate, diverge
 - Too small → takes forever to converge
 - Just right → converges smoothly
+
+### Deriving the Exact Learning-Rate Boundary (Not Just "Try Smaller Values")
+
+"Too large" isn't vague — for a quadratic loss it has an exact numeric threshold you
+can derive. Take `f(w) = c·w²` (curvature `c`, since `f''(w) = 2c`). Gradient
+descent updates:
+```
+w_{t+1} = w_t - α·f'(w_t) = w_t - α·(2c·w_t) = (1 - 2αc)·w_t
+```
+
+This is a linear recurrence: each step multiplies `w` by the factor `(1-2αc)`. It
+converges to 0 (the minimum) if and only if `|1-2αc| < 1`, which expands to:
+```
+-1 < 1-2αc < 1
+0 < 2αc < 2
+0 < α < 1/c
+```
+
+So the exact convergence boundary is `α < 1/c`. At `α = 1/c` exactly, the update
+factor is `(1-2)= -1`, so `w` oscillates between `+w₀` and `-w₀` forever without
+converging or diverging. For `α > 1/c`, `|1-2αc| > 1` and the sequence blows up
+geometrically.
+
+**Check this against Task 4's numbers later in this lesson.** The loss there is
+`f(w) = 100w₀² + w₁²`, so along the `w₀` direction, `c = 100`, and the derived
+boundary is `α < 1/100 = 0.01`. That's *exactly* why `lr=0.009` converges and
+`lr=0.011` diverges in that task: at `α=0.011`, the update factor along `w₀` is
+`1-2(0.011)(100) = 1-2.2 = -1.2`, and `|-1.2| > 1`, so `w₀` grows in magnitude every
+step (`w₀ → -1.2w₀ → 1.44w₀ → -1.728w₀ → ...`), which is precisely divergence. At
+`α=0.009`, the factor is `1-2(0.009)(100) = 1-1.8 = -0.8`, and `|-0.8| < 1`, so it
+shrinks toward 0 every step, oscillating in sign but converging — exactly matching
+the observed behavior. This is also *why* elongated (ill-conditioned) loss bowls are
+hard to optimize: the safe learning rate is capped by the *steepest* direction
+(`c=100` here), while the shallow direction (`c=1`, boundary `α<1`) is starved of
+progress at that same small `α` — the entire motivation for adaptive per-parameter
+optimizers like Adam.
 
 ---
 
@@ -288,6 +351,61 @@ A few things change at that scale:
 
 ---
 
+### A Second Worked Example — Deriving the Softmax + Cross-Entropy Gradient
+
+This is the single most common gradient in all of ML classification, and it has a
+famously clean closed form that's worth deriving fully rather than memorizing.
+
+**Setup.** Logits `z = [z₁,...,zₖ]`, softmax probabilities `pᵢ = e^zᵢ / S` where
+`S = Σⱼe^zⱼ`, and cross-entropy loss against one-hot label `y`:
+```
+L = -Σᵢ yᵢ ln(pᵢ)
+```
+
+**Step 1 — derivative of pᵢ w.r.t. zₖ,** via the quotient rule on `pᵢ = e^zᵢ/S`:
+```
+∂pᵢ/∂zₖ = [∂(e^zᵢ)/∂zₖ · S − e^zᵢ · ∂S/∂zₖ] / S²
+```
+`∂(e^zᵢ)/∂zₖ = e^zᵢ` if `i=k`, else `0`. And `∂S/∂zₖ = e^zₖ` (since `S` is a sum and
+only the `k`-th term depends on `zₖ`). Substituting:
+```
+∂pᵢ/∂zₖ = [𝟙(i=k)·e^zᵢ·S − e^zᵢ·e^zₖ] / S²
+        = 𝟙(i=k)·(e^zᵢ/S) − (e^zᵢ/S)(e^zₖ/S)
+        = pᵢ·(𝟙(i=k) − pₖ)
+```
+
+**Step 2 — chain rule through the loss:**
+```
+∂L/∂zₖ = -Σᵢ yᵢ·(1/pᵢ)·∂pᵢ/∂zₖ = -Σᵢ yᵢ·(1/pᵢ)·pᵢ·(𝟙(i=k)−pₖ) = -Σᵢ yᵢ·(𝟙(i=k)−pₖ)
+```
+
+**Step 3 — expand the sum**, using `Σᵢyᵢ = 1` (one-hot vector sums to 1):
+```
+∂L/∂zₖ = -(yₖ·1 − pₖ·Σᵢyᵢ) = -(yₖ − pₖ) = pₖ - yₖ
+```
+
+The entire softmax+cross-entropy gradient collapses to `p - y` — predicted
+probability minus true label, per class. This is why the `.backward()` call for a
+classifier's final layer is essentially free to compute and numerically well-behaved
+(no products of small numbers the way the sigmoid case has).
+
+**Worked numbers.** Three-class logits `z = [2.0, 1.0, 0.1]`, true class 0
+(`y=[1,0,0]`):
+```
+e^2.0=7.389, e^1.0=2.718, e^0.1=1.105
+S = 7.389+2.718+1.105 = 11.212
+
+p = [7.389/11.212, 2.718/11.212, 1.105/11.212] = [0.6590, 0.2423, 0.0986]
+
+∂L/∂z = p - y = [0.6590-1, 0.2423-0, 0.0986-0] = [-0.3410, 0.2423, 0.0986]
+```
+
+Interpretation: class 0's logit gets pushed up (negative gradient → increase it
+during the update), while classes 1 and 2 get pushed down, in exact proportion to
+how much probability mass they're wrongly holding.
+
+---
+
 ## Automatic Differentiation — PyTorch's autograd
 
 You never compute gradients manually in practice. PyTorch tracks operations and
@@ -365,6 +483,174 @@ Low  |∂L/∂w| → this weight barely matters → small update
    Solution: Gradient clipping (cap gradient magnitude at a threshold).
 ```
 
+### Deriving Exactly *Which* Layer Overflows or Underflows (Edge Case: Float Precision)
+
+The bullets above assert "gradient ≈ 0.9^20 ≈ 0.12" and "gradient becomes NaN," but
+a naive implementation doesn't fail at an arbitrary layer — it fails at a *precisely
+computable* layer, because float32 has hard numeric limits: the largest representable
+value is about `3.4×10³⁸`, and the smallest positive normal value is about
+`1.18×10⁻³⁸`. If the chain rule multiplies a roughly constant per-layer factor `r`
+across `L` layers, the gradient magnitude is approximately `r^L`, and you can solve
+directly for the layer count where it breaks.
+
+**Exploding case, r = 3.0 (weights initialized too large):**
+```
+r^L > 3.4×10³⁸
+L > ln(3.4×10³⁸) / ln(3.0) = 87.63 / 1.0986 ≈ 79.8
+```
+So at layer **80**, the gradient overflows to `inf` in float32, and the very next
+arithmetic operation involving it (e.g. subtracting it from a weight, or multiplying
+it by another gradient upstream) produces `NaN`. This is why exploding-gradient
+crashes in deep networks so often appear to happen "randomly" around a similar depth
+across similar architectures — it isn't random, it's `log(float32_max)/log(r)`.
+
+**Vanishing case, r = 0.9 (typical for saturated sigmoid layers, since max
+`σ'(x)=0.25` and typical products are smaller):**
+```
+r^L < 1.18×10⁻³⁸
+L > ln(1.18×10⁻³⁸) / ln(0.9) = (-87.3) / (-0.1054) ≈ 828
+```
+So at roughly layer **828**, the gradient underflows to exactly `0.0` in float32 —
+not "very small," but bit-for-bit zero, meaning every weight before that layer
+receives *zero* gradient and literally never updates, no matter how long training
+runs. This is precisely why architectures deeper than a few dozen layers (ResNets,
+Transformers) need residual/skip connections: a skip connection adds an identity path
+(`r=1` exactly) alongside the shrinking path, so the *total* gradient can't decay
+below what flows through the identity term, regardless of how deep the network is.
+
+---
+
+## Failure Modes & Production War Stories
+
+- **Loss went to `NaN` at exactly step 341, every time, on the same dataset.** A
+  learning rate of `0.5` was used for a layer whose local curvature was `c≈50`; the
+  derived convergence boundary is `α<1/c=0.02`, so `0.5` was 25× over the safe limit.
+  The update factor `|1-2αc| = |1-2(0.5)(50)| = 49`, meaning the weight roughly
+  49×'d in magnitude every step — by step 341, `49^k` had exceeded float32's max
+  (`3.4×10³⁸`), producing `inf`, then `NaN` on the next operation. Diagnosed by
+  logging per-layer gradient norms every step and watching them grow geometrically
+  (`12 → 588 → 28,812 → ...`, ratio ≈49 each time) well before the crash. Fix:
+  learning rate reduced to `0.005` (10× under the derived boundary) and gradient
+  clipping added at norm 1.0 as a safety net.
+
+- **A 60-layer sigmoid network showed zero improvement in the first 45 layers after
+  100 epochs.** Gradient norm at layer 1 was `3×10⁻¹¹`, at layer 60 it was `0.4` — a
+  ten-billion-fold difference. Root cause: sigmoid's derivative maxes out at `0.25`
+  and most activations were saturated (`|x|>4`, where `σ'(x)<0.02`), so the
+  per-layer factor was closer to `0.05` than `0.9`; `0.05^45 ≈ 10⁻⁵⁹`, underflowing
+  float32 (`min≈1.18×10⁻³⁸`) by 20+ orders of magnitude around layer 25. Diagnosed
+  by plotting `log(gradient_norm)` vs. layer index — a straight downward line
+  confirmed exponential decay, and its slope gave the per-layer factor directly.
+  Fix: switched hidden activations to ReLU (`f'=1` for `x>0`, no saturation) and
+  added batch normalization; gradient norm at layer 1 rose to `0.02` within one epoch.
+
+- **Forgetting `optimizer.zero_grad()` before `loss.backward()` caused loss to blow
+  up after exactly 3 epochs, every run.** PyTorch accumulates gradients by default
+  instead of overwriting them; without clearing, gradients from batch 2 were added
+  on top of batch 1's, batch 3 added on top of that, etc. — an unintended, silently
+  growing effective learning rate. By epoch 3 (roughly 300 batches at batch size
+  32), accumulated gradient norms had grown roughly 300× larger than a single
+  batch's, well past the divergence boundary for the configured `lr`. Diagnosed by
+  printing `sum(p.grad.norm() for p in model.parameters())` immediately after
+  `backward()` and noticing it grew monotonically across batches instead of staying
+  roughly constant. Fix: added `optimizer.zero_grad()` at the top of every training
+  step (a one-line fix, but only findable once the *mechanism* — accumulation, not
+  a typo — was understood).
+
+- **Cross-entropy loss returned `-inf` intermittently, only on certain batches.** A
+  model occasionally produced a predicted probability of exactly `0.0` or `1.0` for
+  a class (common once the model is confident and well-trained), and
+  `L=-Σy·ln(p)` evaluates `ln(0)=-inf`. This didn't show up in early training (when
+  predictions are near uniform, e.g. `p≈0.33` for 3 classes) — it only appeared
+  after ~40 epochs once the model became confident. Diagnosed by isolating the
+  batch and checking `model(x).min()`, finding an exact `0.0` after softmax due to
+  float32 underflow of a very negative logit (`e^-90 ≈ 0` in float32). Fix: replaced
+  manual `log(softmax(z))` with the fused, numerically stable
+  `log_softmax`/`cross_entropy` functions, which compute the softmax-cross-entropy
+  gradient (`p-y`, derived above) without ever forming `p` as an intermediate
+  quantity that could hit exactly 0 or 1.
+
+- **Adam with its "safe default" `lr=1e-3` diverged on a new architecture within 12
+  steps.** The default that works for one architecture isn't universal — this
+  network's first layer had no normalization, so raw input magnitudes around `500`
+  (unnormalized pixel-like values) combined with `lr=1e-3` still exceeded the local
+  convergence boundary for that layer's effective curvature. Diagnosed by checking
+  loss values step-by-step: `2.1 → 4.8 → 19.3 → 340 → NaN` — clearly geometric
+  growth, not noisy-but-converging behavior. Fix: added input normalization
+  (subtract mean, divide by std) so the effective curvature dropped by roughly the
+  square of the scale factor, bringing `lr=1e-3` back under the convergence boundary.
+
+---
+
+## Interview-Level Drills
+
+### D1. Derive `σ'(x) = σ(x)(1-σ(x))` from the definition of sigmoid. Then explain, using that formula, why sigmoid hidden layers cause vanishing gradients in deep networks.
+
+**Answer:** `σ(x)=1/(1+e^-x)`. Differentiate via the chain rule on `(1+e^-x)^-1`:
+`σ'(x) = -(1+e^-x)^-2·(-e^-x) = e^-x/(1+e^-x)²`. Since `1-σ(x)=e^-x/(1+e^-x)`,
+multiplying gives `σ(x)(1-σ(x)) = e^-x/(1+e^-x)² = σ'(x)`. The maximum of this
+product is `0.25` at `x=0` and shrinks toward `0` as `|x|` grows (saturation). In a
+deep network, the chain rule multiplies one such factor per layer; even at the
+theoretical best case of `0.25` per layer, `0.25^10 ≈ 9.5×10⁻⁷` — already tiny after
+just 10 layers — and typical saturated layers are far below `0.25`, reaching
+underflow (exact `0.0` in float32) within a few dozen layers, as derived numerically
+earlier in this lesson.
+
+### D2. Derive the exact learning-rate boundary above which gradient descent diverges on a quadratic loss, and use it to explain why a single global learning rate struggles on ill-conditioned losses.
+
+**Answer:** For `f(w)=cw²`, the update is `w_{t+1}=(1-2αc)w_t`, a geometric sequence
+that converges iff `|1-2αc|<1`, i.e. `0<α<1/c`. If a loss has two directions with
+very different curvatures (e.g. `c₁=100`, `c₂=1`, as in this lesson's Task 4), the
+safe learning rate is bounded by the steep direction (`α<0.01`), but that same small
+`α` makes negligible progress along the shallow direction (which could safely use
+`α<1`). A single scalar learning rate can't be both — this is exactly the problem
+adaptive optimizers (Adam, RMSProp) solve by rescaling the step size per parameter
+based on that parameter's own gradient history.
+
+### D3. Loss is `NaN` at training step 341. Walk through your diagnostic process, citing what you'd expect to see at each step if it's an exploding gradient versus a data bug.
+
+**Answer:** First check whether the loss was already large and growing geometrically
+in the steps just before the `NaN` (e.g. `12 → 588 → 28,812`, ratio ≈49 each step) —
+that signature is exploding gradients, and the ratio itself tells you the effective
+`(1-2αc)` factor, which you can use to back out a safe learning rate. If instead the
+loss was flat and reasonable right up until the `NaN` appears in a single step, check
+the input batch for a data bug first — a `0` inside a `log()`, a division by a
+zero-variance feature, or an unnormalized outlier value (e.g. a corrupted row with
+value `1e30`) that produces `inf` on the very first forward pass, unrelated to the
+optimizer.
+
+### D4. Derive the softmax + cross-entropy gradient with respect to the logits. Why is this specific result considered "nice," numerically?
+
+**Answer:** With `pᵢ=e^zᵢ/Σⱼe^zⱼ` and `L=-Σᵢyᵢln(pᵢ)`, the chain rule (via the
+quotient-rule derivative `∂pᵢ/∂zₖ = pᵢ(𝟙(i=k)-pₖ)`) collapses to `∂L/∂zₖ = pₖ-yₖ`.
+It's numerically nice because the gradient is bounded in `[-1,1]` regardless of how
+extreme the logits are (unlike, say, differentiating `log` and `softmax` as two
+separate unstable steps, which can hit `log(0)`), and because implementations fuse
+softmax+cross-entropy into one numerically stable operation (`log_softmax` +
+`nll_loss`) specifically to avoid ever materializing a probability of exactly 0 or 1.
+
+### D5. What's the first thing you check when a model's early layers show gradient norms 10 orders of magnitude smaller than its later layers?
+
+**Answer:** Compute the per-layer decay ratio directly: `ratio = (grad_norm at layer
+k) / (grad_norm at layer k+1)` averaged across a few layers, then check whether
+`ratio^(depth)` roughly matches the observed total decay — this confirms it's
+multiplicative vanishing gradient (as derived above) rather than, say, dead ReLUs or
+a single broken layer. Then check the activation function (sigmoid/tanh saturate;
+ReLU doesn't) and whether residual/skip connections exist — their absence in a deep
+network is the most common root cause, since a skip connection guarantees an `r=1`
+gradient path that can't decay regardless of depth.
+
+### D6. At what depth does plain gradient-based training of a sigmoid-activation MLP become practically untrainable, and how did you arrive at that number rather than guessing?
+
+**Answer:** Using the derived vanishing-gradient formula `r^L < float32_min` with a
+realistic saturated-sigmoid factor `r≈0.9`: `L > ln(1.18×10⁻³⁸)/ln(0.9) ≈ 828`. But
+"practically untrainable" happens far earlier than exact underflow — once gradients
+drop below roughly `1e-7` to `1e-6` (a few dozen layers in, given `r=0.9`:
+`0.9^130≈1.3×10⁻⁶`), updates become too small to meaningfully move weights within a
+reasonable number of training steps, even though they're not literally zero yet.
+This is why, historically, plain sigmoid MLPs deeper than ~10-20 layers were
+considered untrainable well before anyone hit the literal float32 underflow floor.
+
 ---
 
 ## Summary
@@ -373,10 +659,13 @@ Low  |∂L/∂w| → this weight barely matters → small update
 - Gradient = multi-dimensional derivative = vector of partial derivatives
 - Gradient points uphill → go downhill by subtracting gradient
 - Gradient descent: w ← w - α∇L is the update rule behind ALL ML training
+- The exact GD convergence boundary on a quadratic loss is `α < 1/c` (curvature `c`) — this is why a single learning rate struggles on ill-conditioned losses
 - Chain rule: gradient flows backwards through composed functions → backpropagation
 - Real networks branch, so gradients sum over every path from a weight to the loss (multivariate chain rule) — not a single straight chain
+- Softmax + cross-entropy's gradient collapses to the clean form `p - y`
 - PyTorch autograd computes all gradients automatically via `loss.backward()`
 - High-dimensional loss surfaces are full of saddle points, not clean bowls — SGD's noise helps escape them
+- Vanishing/exploding gradients hit exact, computable layer counts given float32's numeric range — not vague "deep network" folklore
 
 ---
 

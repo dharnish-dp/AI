@@ -154,6 +154,69 @@ print(f"F1 Score:  {f1_score(y_true, y_pred):.4f}")
 print("\n", classification_report(y_true, y_pred))
 ```
 
+### Hand-Computed Example — Full Confusion Matrix Arithmetic
+
+100 patients screened for a disease that truly affects 20 of them (20% prevalence).
+The model flags 25 as positive; of those 25 flagged, 18 are truly diseased.
+
+```
+Ground truth: 20 diseased, 80 healthy
+Model flags 25 positive, 75 negative
+Of the 25 flagged positive: 18 are truly diseased (TP), so 25-18=7 are healthy (FP)
+Of the 20 truly diseased: 18 were caught (TP), so 20-18=2 were missed (FN)
+Of the 80 truly healthy: 7 were wrongly flagged (FP), so 80-7=73 correctly cleared (TN)
+
+Confusion matrix:
+                Predicted Neg   Predicted Pos
+Actual Neg           73 (TN)         7 (FP)
+Actual Pos            2 (FN)        18 (TP)
+
+Sanity check: TN+FP+FN+TP = 73+7+2+18 = 100 ✓ (all patients accounted for)
+
+Accuracy  = (TP+TN)/(total) = (18+73)/100 = 91/100 = 0.91
+Precision = TP/(TP+FP) = 18/(18+7) = 18/25 = 0.72
+Recall    = TP/(TP+FN) = 18/(18+2) = 18/20 = 0.90
+F1        = 2*(Precision*Recall)/(Precision+Recall)
+          = 2*(0.72*0.90)/(0.72+0.90) = 2*0.648/1.62 = 1.296/1.62 = 0.80
+```
+
+Notice accuracy (0.91) looks great but hides that 2 of 20 sick patients were missed
+(10% miss rate) and nearly a third of positive flags were false alarms (28% of
+flagged patients were actually healthy) — exactly why a single scalar metric,
+whichever one you pick, only tells part of the story; always report the full
+confusion matrix or at minimum precision AND recall together.
+
+### Degenerate Case — Precision Undefined (0/0) When the Model Predicts Zero Positives
+
+Extend the disease-screening example to a badly miscalibrated model that, at its
+default threshold, is so conservative it flags NO ONE as positive (TP=0, FP=0):
+
+```
+Confusion matrix:
+                Predicted Neg   Predicted Pos
+Actual Neg            80 (TN)        0 (FP)
+Actual Pos            20 (FN)        0 (TP)
+
+Accuracy  = (0+80)/100 = 0.80   ← looks "fine" at a glance!
+Precision = TP/(TP+FP) = 0/(0+0) = 0/0 → UNDEFINED (division by zero)
+Recall    = TP/(TP+FN) = 0/(0+20) = 0.0
+F1        = 2*(undefined * 0.0)/(undefined + 0.0) → UNDEFINED
+```
+
+A naive from-scratch implementation of precision will raise `ZeroDivisionError` or
+silently produce `NaN` here. sklearn's convention (and the mathematically
+defensible one) is to define precision as 0.0 in this case with a
+`UndefinedMetricWarning`, on the reasoning that "the model made zero positive
+predictions, so among the (zero) things it called positive, the fraction correct
+is trivially reported as 0 rather than left undefined" — but this is a convention,
+not a derivable fact, and different libraries handle it differently (some raise,
+some warn-and-return-0, some return NaN). The production lesson: NEVER just call
+`f1_score()` and trust the number blindly on a very conservative or very
+aggressive model — always also check `(y_pred==1).sum()` (how many positives the
+model actually predicted) before trusting precision/F1, because a suspiciously
+high precision score can be a `0/0→0` or a `1/1` artifact from a model predicting
+almost nothing, not genuine skill.
+
 ### ROC-AUC — Threshold-Independent Metric
 
 ```python
@@ -175,6 +238,144 @@ plt.xlabel("False Positive Rate")
 plt.ylabel("True Positive Rate (Recall)")
 plt.title(f"ROC Curve (AUC={auc:.3f})")
 ```
+
+### Deriving Why AUC = "Probability a Random Positive Outranks a Random Negative"
+
+The claim in the code comment above ("AUC=0.85 means 85% of the time the model
+ranks a random positive higher than a random negative") isn't just a convenient
+restatement — it's a theorem (the Mann-Whitney U statistic equivalence), and it's
+provable directly from the ROC curve's construction.
+
+**Setup.** The ROC curve plots TPR (y-axis) against FPR (x-axis) as the decision
+threshold t sweeps from 1 down to 0. At threshold t, `TPR(t) = P(ŷ > t | y=1)` and
+`FPR(t) = P(ŷ > t | y=0)`. AUC is the area under this curve:
+`AUC = ∫₀¹ TPR(FPR⁻¹(x)) dx`, which by a change of variables (integrating over t
+instead of FPR directly, using `dx = FPR'(t)dt`) becomes:
+
+```
+AUC = ∫ TPR(t) · (-FPR'(t)) dt   over t from 1 to 0 (flipping sign for direction)
+    = -∫ P(ŷ>t | y=1) · d/dt[P(ŷ>t | y=0)] dt
+```
+
+**Step — recognize this integral as an expectation.** `-FPR'(t)dt` is exactly the
+probability density of a random negative example's score falling at exactly t
+(since FPR(t) is P(score>t) for negatives, its negative derivative is the density
+of the negative-class score distribution). So the integral says: "for a randomly
+drawn negative example with score exactly t, what's the probability a randomly
+drawn positive example scores higher than t?" — integrated (averaged) over every
+possible t weighted by how likely a negative example is to land there. That is
+*precisely* the definition of `P(score_positive > score_negative)` for a randomly
+drawn positive/negative pair. Formally:
+
+```
+AUC = P(ŷ_pos > ŷ_neg)   for a randomly drawn positive example and negative example
+```
+
+(with ties handled as 0.5 credit in the discrete/finite-sample version, which is
+what `roc_auc_score` computes via the Mann-Whitney U statistic under the hood —
+this is why `roc_auc_score` and the Mann-Whitney U test are mathematically the
+same computation, just packaged for different purposes.)
+
+### Hand-Computed Example — Verify the AUC = Ranking-Probability Claim
+
+3 positive examples (scores 0.9, 0.6, 0.3) and 2 negative examples (scores 0.7,
+0.2). Compute AUC two ways and confirm they match.
+
+```
+METHOD 1 — count all positive/negative pairs, score 1 if positive > negative,
+0.5 if tied, 0 if negative > positive:
+
+Pairs (pos, neg):
+  (0.9, 0.7): 0.9 > 0.7 → 1
+  (0.9, 0.2): 0.9 > 0.2 → 1
+  (0.6, 0.7): 0.6 < 0.7 → 0
+  (0.6, 0.2): 0.6 > 0.2 → 1
+  (0.3, 0.7): 0.3 < 0.7 → 0
+  (0.3, 0.2): 0.3 > 0.2 → 1
+
+Total pairs = 3*2 = 6.  Sum of scores = 1+1+0+1+0+1 = 4
+AUC (Method 1) = 4/6 = 0.667
+
+METHOD 2 — trace the ROC curve directly. Sort all 5 scores descending with labels:
+  0.9(P), 0.7(N), 0.6(P), 0.3(P), 0.2(N)
+
+Sweep threshold from high to low, plotting (FPR, TPR) after each point:
+  Start: (FPR=0, TPR=0)
+  After 0.9(P): TP=1/3 → TPR=0.333, FP=0/2 → FPR=0.0   point (0.0, 0.333)
+  After 0.7(N): TP=1/3, FP=1/2 → FPR=0.5                 point (0.5, 0.333)
+  After 0.6(P): TP=2/3=0.667, FP=1/2=0.5                 point (0.5, 0.667)
+  After 0.3(P): TP=3/3=1.0,   FP=1/2=0.5                 point (0.5, 1.0)
+  After 0.2(N): TP=3/3=1.0,   FP=2/2=1.0                 point (1.0, 1.0)
+
+Area under this step curve (trapezoids between consecutive points):
+  (0,0.333)→(0.5,0.333): width=0.5, height=0.333 → rectangle area = 0.5*0.333=0.1665
+  (0.5,0.333)→(0.5,0.667): width=0 (vertical jump) → area=0
+  (0.5,0.667)→(0.5,1.0): width=0 → area=0
+  (0.5,1.0)→(1.0,1.0): width=0.5, height=1.0 → area=0.5*1.0=0.5
+
+Total AUC (Method 2) = 0.1665 + 0.5 = 0.667
+```
+
+Both methods give **exactly 0.667** — confirming the theorem, not just illustrating
+it. This also shows precisely why AUC is threshold-independent: it's computed by
+sweeping over ALL thresholds and integrating, never committing to one.
+
+### Deriving the Bias-Variance Decomposition (Not Just Stating It)
+
+`Total Error = Bias² + Variance + Irreducible Noise` is asserted in most courses.
+Derive it from the definition of expected squared error, no steps skipped.
+
+**Setup.** Assume the true relationship is `y = f(x) + ε`, where `ε` is
+zero-mean noise (`E[ε]=0`) with variance `σ²`, independent of x. Let `f̂(x)` be a
+model trained on a random training set (so `f̂` itself is a random variable —
+different training sets produce different fitted functions). We want
+`E[(y - f̂(x))²]`, the expected squared error at a fixed test point x, averaged
+over both the noise ε and the randomness of which training set produced f̂.
+
+**Step 1 — substitute y = f(x) + ε and expand the square.**
+
+```
+E[(y-f̂)²] = E[(f(x) + ε - f̂)²]
+```
+
+Add and subtract `E[f̂]` (the average prediction across all possible training
+sets) inside the parenthesis — a standard "add zero" trick:
+
+```
+= E[( (f(x) - E[f̂]) + (E[f̂] - f̂) + ε )²]
+```
+
+**Step 2 — expand the square of a three-term sum.** For terms A, B, C:
+`(A+B+C)² = A² + B² + C² + 2AB + 2AC + 2BC`. Here `A = f(x)-E[f̂]` (a constant, not
+random — call it "Bias"), `B = E[f̂]-f̂` (random, depends on training set), `C = ε`
+(random noise, independent of everything else).
+
+```
+E[(A+B+C)²] = A² + E[B²] + E[C²] + 2A·E[B] + 2A·E[C] + 2E[BC]
+```
+
+**Step 3 — kill the cross terms one at a time.**
+- `E[B] = E[E[f̂]-f̂] = E[f̂] - E[f̂] = 0` (by definition of E[f̂]), so `2A·E[B]=0`.
+- `E[C] = E[ε] = 0` (given), so `2A·E[C]=0`.
+- `E[BC] = E[B]·E[C] = 0·0 = 0` (B and C are independent — the noise ε is
+  independent of which training set was drawn — so the expectation of the product
+  factors into the product of expectations).
+
+**Step 4 — what remains.**
+
+```
+E[(y-f̂)²] = A² + E[B²] + E[C²]
+          = (f(x)-E[f̂])²  +  E[(f̂-E[f̂])²]  +  E[ε²]
+          =    Bias²      +      Variance    +   σ²  (irreducible noise)
+```
+
+Every term now has a name matching its formula exactly: `Bias = f(x)-E[f̂]` (how far
+the model's AVERAGE prediction is from truth), `Variance = E[(f̂-E[f̂])²]` (exactly
+the statistical definition of variance — how much f̂ fluctuates around its own
+mean across different training sets), and `E[ε²]=σ²` (the noise variance, present
+regardless of model choice). This decomposition is exact, not approximate — no
+terms were dropped, only cross-terms that provably equal zero under the stated
+independence assumptions.
 
 ### Choosing the Right Classification Metric
 
@@ -331,14 +532,197 @@ you've overfit to the test set. Performance in production will be worse.
 
 ---
 
+## Failure Modes & Production War Stories
+
+**1. A model reported CV AUC of 0.94 but production AUC of 0.71 within the first
+week, traced to target leakage through a feature computed AFTER the prediction
+point in time.** The feature `days_since_last_support_ticket` was computed using
+the ENTIRE customer history at the time the training dataset was built (including
+tickets filed after the churn event being predicted) — for churned customers, a
+support ticket often gets filed as part of the cancellation process itself, so
+this feature leaked a near-perfect signal that would never be available at actual
+prediction time (before churn happens). Diagnosed by checking feature importance
+(this feature dominated at >0.4 importance) combined with manually tracing one
+row's feature-computation timestamp against its label-event timestamp — the
+feature's data was pulled 2 weeks AFTER the labeled churn date for several rows.
+Fix: rebuilt the feature pipeline with strict point-in-time correctness (only use
+data available strictly before the prediction cutoff for every row), which is
+the single most common real-world cause of "great offline metrics, terrible
+production performance."
+
+**2. Nested cross-validation reported AUC 0.88 ± 0.03, but a single 80/20 train-
+test split reported 0.95 — the team almost shipped based on the optimistic single-
+split number before someone insisted on cross-validation.** Root cause: a single
+random split can, by chance, place an unusually "easy" subset of data in the test
+fold — the 0.95 split happened to have a test set that under-represented a hard
+subpopulation (customers in a specific low-activity segment that the model
+consistently struggled with). Diagnosed by looking at the per-fold AUC breakdown
+from the 5-fold CV (`[0.91, 0.90, 0.87, 0.84, 0.88]`) and noticing folds 3-4 were
+substantially worse — investigating those specific fold's held-out rows revealed
+the hard subpopulation. Fix: always report CV mean±std, not a single split; a std
+of 0.03-0.05 across folds like this is a meaningful signal of real performance
+variability that a single lucky/unlucky split would have hidden entirely.
+
+**3. `StandardScaler().fit_transform()` was called once on the full dataset before
+`train_test_split`, inflating validation accuracy by roughly 3 percentage points
+compared to a corrected pipeline — small but real leakage that compounded across
+dozens of models trained the same buggy way.** Even though scaling is a "simple"
+transform, fitting it on the full dataset lets the mean/std used to scale test
+rows be influenced by the test rows themselves — a small amount of information
+about the test distribution (its mean and variance) leaks into every training
+row's scaled representation via the shared scaler parameters. Diagnosed by
+re-running the exact same experiment with `Pipeline([('scaler', StandardScaler()),
+('model', ...)])` fit only inside each CV fold — mean CV accuracy dropped from
+0.887 to 0.859, a small but consistent 2.8-point drop, replicated across 12
+different model configurations that had all been evaluated with the leaky
+preprocessing. Fix: ALWAYS wrap preprocessing + model in a single `Pipeline` and
+pass the pipeline (not the pre-scaled data) to `cross_val_score` — this guarantees
+the scaler is refit independently inside each fold, exactly as it would be at
+actual deployment time.
+
+**4. A fraud model's threshold was tuned to maximize F1 on a validation set with
+0.5% fraud rate, then deployed to production where the fraud rate had drifted to
+2.1% (four months later, after a targeted attack campaign) — the "optimal"
+threshold became badly miscalibrated.** F1 (and precision/recall generally) are
+sensitive to the actual class balance at evaluation time, and a threshold chosen
+to balance precision/recall at one base rate does NOT automatically transfer to a
+different base rate — as fraud prevalence rose 4×, the same threshold produced a
+precision that dropped from 0.61 to 0.31 (more false positives relative to true
+positives, because more of the "medium-confidence" flagged transactions were now
+actually fraud that the threshold was calibrated to treat as noise). Diagnosed by
+plotting the model's predicted-probability distribution over time and noticing
+the proportion of high-confidence predictions rising steadily, then confirming
+against ground-truth fraud rate from confirmed chargebacks. Fix: monitor the
+actual positive rate in production continuously and recalibrate/re-threshold
+(or better, retrain) on a cadence tied to detected drift, not a fixed annual
+schedule.
+
+**5. Two data scientists reported different "test AUC" for what they believed was
+the same experiment, off by 0.06, traced to one of them accidentally re-using the
+test set as part of hyperparameter search (GridSearchCV scoring against the held-
+out test split instead of a proper validation split).** Because `GridSearchCV`
+internally cross-validates and picks the best hyperparameters based on whatever
+data it's given, running it directly on what was labeled "test data" silently
+converts that data into a validation set — the reported "test" score after
+selecting the best hyperparameters is now optimistic (the hyperparameters were
+chosen, in part, to do well on exactly that data). Diagnosed by tracing the code:
+one script called `grid_search.fit(X_test, y_test)` by a copy-paste variable-
+naming mistake, then reported `grid_search.best_score_` as "the test score."
+Fix: rigorously separate three data roles (train / validation-for-tuning / test-
+for-final-report-only) with distinct variable names enforced by convention or
+even directory structure, and treat any hyperparameter search touching the
+"test" variable as an automatic code-review red flag.
+
+---
+
+## Interview-Level Drills
+
+**Q1. Derive why accuracy is a special case of a weighted combination of TPR and
+TNR (specificity), and use that to explain exactly why it fails under imbalance.**
+
+**Answer:** `Accuracy = (TP+TN)/n`. Writing `n = n_pos + n_neg` and dividing TP by
+n_pos (giving TPR=Recall) and TN by n_neg (giving TNR=Specificity):
+`Accuracy = (n_pos·TPR + n_neg·TNR)/n = (n_pos/n)·TPR + (n_neg/n)·TNR`. This shows
+accuracy is exactly a prevalence-WEIGHTED average of TPR and TNR, weighted by each
+class's share of the data. Under severe imbalance (say n_neg/n = 0.99), accuracy
+becomes `≈ 0.99·TNR + 0.01·TPR` — it is almost entirely determined by how well the
+model does on the MAJORITY class, and a model that scores TPR=0 (catches zero
+positives) but TNR=1 still achieves accuracy≈0.99. This isn't a vague "accuracy is
+misleading" claim — it's an exact algebraic consequence of the weights n_pos/n and
+n_neg/n in the formula above.
+
+**Q2. Why does the bias-variance decomposition derived above require the
+assumption that noise ε is independent of the training-set randomness (the B, C
+independence used to zero out `E[BC]`)? What real-world scenario violates this?**
+
+**Answer:** The derivation used `E[BC] = E[B]E[C]` specifically because B (which
+training set you happened to draw) and C (the noise on the CURRENT test point) were
+assumed independent. This assumption breaks if the same noise process that
+corrupts the test label also influenced which training examples were available —
+for example, in an active-learning or feedback-loop system where a model's own
+past predictions influence which examples get labeled and included in future
+training data, the "noise" in a label and the composition of the training set can
+become correlated (a systematic labeling bias that affects both). When that
+happens, the clean three-term decomposition picks up nonzero cross-terms, and the
+observed error can no longer be cleanly attributed to bias vs variance vs
+irreducible noise — this is one of the theoretical reasons feedback loops in ML
+systems (recommender systems, fraud models trained on their own flagged cases) are
+notoriously hard to evaluate with textbook bias-variance reasoning.
+
+**Q3. What's the first thing you'd check if k-fold cross-validation gives a much
+tighter std (e.g. 0.005) than you'd naively expect for a dataset with only 500
+rows and 5 folds (100 rows per fold)?**
+
+**Answer:** With only 100 rows per fold, sampling noise alone would typically be
+expected to produce meaningfully different scores fold-to-fold (a rule-of-thumb
+standard error for a proportion-like metric on n=100 is roughly `√(p(1-p)/100)`,
+often several percentage points) — an unusually tight std suggests the folds are
+NOT independent samples of the underlying variability, most commonly because of
+duplicate or near-duplicate rows spread across multiple folds (the same
+information appearing in both a training fold and the fold being tested), or a
+grouping structure not respected by the split (e.g. multiple rows per customer,
+with different customers' rows ending up correlated across folds if `GroupKFold`
+wasn't used when it should have been). First check: `df.duplicated().sum()` and
+whether there's a natural grouping key (customer_id, patient_id) that a plain
+`KFold` might be splitting inconsistently.
+
+**Q4. Derive what happens to Recall and Precision as the classification threshold
+moves from 1.0 down to 0.0, and use that to explain why the ROC and Precision-
+Recall curves have different shapes even though they're built from the same
+underlying score distribution.**
+
+**Answer:** As threshold t decreases from 1.0 to 0.0, strictly more examples get
+predicted positive (monotonic), so TP is non-decreasing and FN is non-increasing —
+meaning `Recall = TP/(TP+FN)` is MONOTONICALLY NON-DECREASING as t decreases (it
+starts at/near 0 when almost nothing is flagged, and reaches 1.0 when everything
+is flagged). Precision has no such monotonicity guarantee: `Precision=TP/(TP+FP)`
+can go up OR down as t decreases, because both TP and FP grow, and their RATIO
+depends on the local density of positive vs negative examples near each threshold
+value — if the next several examples added as t decreases happen to be mostly
+negative, precision drops; if mostly positive, precision can even rise. This
+non-monotonicity is exactly why PR curves can be jagged/non-smooth even when ROC
+curves (built from the always-monotonic TPR, FPR pair) look smooth, and it's the
+mechanistic reason PR-AUC is more sensitive to class imbalance and score
+calibration quality than ROC-AUC.
+
+**Q5. A colleague argues "our model has R²=0.85 on test data, so it must
+generalize well — no need for cross-validation." What's wrong with this reasoning?**
+
+**Answer:** R² computed on a single test split is itself a single sample from a
+distribution of possible R² values depending on which rows randomly landed in
+that split — exactly the same sampling-variability issue that motivates
+cross-validation for any other metric (Q3's SE argument applies here too). A
+single R²=0.85 provides no information about how much that number would move
+under a different split; it could be 0.85±0.02 (very stable, trustworthy) or
+0.85±0.15 (highly split-dependent, meaning the single reported number is close to
+meaningless as a generalization estimate). Additionally, R² alone says nothing
+about WHERE the errors are concentrated (e.g. an R²=0.85 model could still be
+badly biased on a specific, business-critical subpopulation while looking great
+in aggregate) — the fix for both issues is the same: cross-validate AND stratify
+error analysis by relevant subgroups, never trust a single aggregate number from a
+single split as proof of "generalizing well."
+
+---
+
 ## Summary
 
-- Always split train/test before any preprocessing. Fit preprocessing on train only.
-- Regression metrics: MAE (interpretable), RMSE (penalizes large errors), R² (explained variance)
-- Classification: don't use accuracy for imbalanced data — use F1, ROC-AUC instead
-- Cross-validation gives reliable estimates with uncertainty (mean ± std)
-- Bias = model too simple, Variance = model too complex
-- The test set is used ONCE, at the very end. Never tune on it.
+- Always split train/test before any preprocessing. Fit preprocessing on train only
+  — wrap it in a `Pipeline` so cross-validation refits it independently per fold.
+- Regression metrics: MAE (interpretable), RMSE (penalizes large errors), R²
+  (explained variance, itself a single-split-dependent random variable — cross-validate it too).
+- Classification: don't use accuracy for imbalanced data — it's provably a
+  prevalence-weighted average of TPR/TNR, dominated by whichever class is larger.
+  Use F1, ROC-AUC (= P(random positive ranks above random negative), a provable
+  theorem, not folklore), or PR-AUC instead.
+- Cross-validation gives reliable estimates with uncertainty (mean ± std); an
+  unexpectedly tight std often signals duplicate rows or an unrespected grouping structure.
+- Bias-variance decomposition of MSE is an EXACT algebraic identity
+  (`E[(y-f̂)²] = Bias² + Variance + σ²`), derivable from expanding a squared
+  three-term sum and using independence to zero out cross-terms — not an
+  approximation or a rule of thumb.
+- The test set is used ONCE, at the very end. Never tune on it — and audit every
+  feature for point-in-time correctness, the single most common real-world cause
+  of a train/production performance gap.
 
 ---
 

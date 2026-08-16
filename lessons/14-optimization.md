@@ -101,6 +101,71 @@ class SGDMomentum:
             p -= self.lr * self.velocity[i]
 ```
 
+### Harder Case: Plain SGD Oscillates on an Ill-Conditioned Bowl — Momentum Damps It, By the Numbers
+
+Use the textbook example of a bad loss surface: `L(w1,w2) = 0.5×w1² + 12.5×w2²` — a
+bowl that's steep in the w2 direction (coefficient 12.5) and shallow in the w1
+direction (coefficient 0.5), a curvature ratio of 25:1. The gradient is
+`∂L/∂w1 = w1`, `∂L/∂w2 = 25×w2`. Start at `(w1,w2) = (1.0, 1.0)`, `lr = 0.05`.
+
+```
+PLAIN SGD, no momentum:  w ← w - lr×∇L
+
+Step 1: g = (1.0, 25.0)
+  w1 = 1.0 - 0.05×1.0  = 0.9500
+  w2 = 1.0 - 0.05×25.0 = 1.0 - 1.25 = -0.2500     ← overshot PAST zero already
+
+Step 2: g = (0.9500, 25×(-0.25)) = (0.9500, -6.2500)
+  w1 = 0.9500 - 0.05×0.9500  = 0.9025
+  w2 = -0.2500 - 0.05×(-6.25) = -0.2500 + 0.3125 = 0.0625    ← overshot back
+
+Step 3: g = (0.9025, 25×0.0625) = (0.9025, 1.5625)
+  w1 = 0.9025 - 0.05×0.9025 = 0.8574
+  w2 = 0.0625 - 0.05×1.5625 = 0.0625 - 0.0781 = -0.0156      ← still bouncing sign
+
+w2 trajectory: 1.0 → -0.25 → 0.0625 → -0.0156 → ...   (sign flips EVERY step,
+magnitude shrinking by exactly 0.25x each time since |1 - lr×25| = |1-1.25| = 0.25)
+Meanwhile w1 trajectory: 1.0 → 0.95 → 0.9025 → 0.8574 → ...  (smooth, monotonic,
+shrinking by (1-lr×1) = 0.95x per step — barely making progress)
+
+At this lr, w2 (the steep direction) oscillates in sign every step while w1 (the
+shallow direction) creeps down 20x more slowly per unit of "danger" — this IS the
+"ravine" problem from the top of this lesson, shown as literal numbers, not a diagram.
+```
+
+```
+MOMENTUM (β=0.9), same start, same lr=0.05:   v ← β·v + (1-β)·g,  w ← w - lr·v
+
+Step 1: g=(1.0,25.0), v_0=(0,0)
+  v1 = 0.9×0 + 0.1×(1.0,25.0) = (0.10, 2.50)
+  w1 = 1.0000 - 0.05×0.10 = 0.9950
+  w2 = 1.0000 - 0.05×2.50 = 0.8750
+
+Step 2: g=(0.9950, 25×0.8750)=(0.9950, 21.875)
+  v2 = 0.9×(0.10,2.50) + 0.1×(0.9950,21.875) = (0.090+0.0995, 2.25+2.1875) = (0.1895, 4.4375)
+  w1 = 0.9950 - 0.05×0.1895 = 0.9855
+  w2 = 0.8750 - 0.05×4.4375 = 0.8750 - 0.2219 = 0.6531
+
+Step 3: g=(0.9855, 25×0.6531)=(0.9855, 16.328)
+  v3 = 0.9×(0.1895,4.4375) + 0.1×(0.9855,16.328) = (0.1706+0.0986, 3.994+1.633) = (0.2692, 5.627)
+  w1 = 0.9855 - 0.05×0.2692 = 0.9721
+  w2 = 0.6531 - 0.05×5.627  = 0.6531 - 0.2814 = 0.3718
+
+w2 trajectory: 1.0 → 0.875 → 0.653 → 0.372 → ...    NO SIGN FLIPS — monotonically
+decreasing toward 0, because the exponential moving average of the gradient smooths
+out the overshoot that plain SGD's single noisy gradient sample caused every step.
+```
+
+**The mechanism, stated precisely:** plain SGD's step in the w2 direction is
+`lr × 25 × w2 = 1.25 × w2`, and since `1.25 > 1`, each step OVERSHOOTS the minimum by
+a factor of 0.25 in the opposite direction — this is a discrete-time instability
+condition (`|1 - lr×curvature| > 1`), not a vague "bounciness." Momentum's velocity
+term is a weighted average of the last several raw gradients, which damps this
+overshoot because consecutive raw gradients in a flip-flopping direction partially
+cancel in the average, while consecutive gradients in a consistent direction (like w1)
+reinforce each other — exactly the "builds up in consistent directions, cancels in
+oscillating directions" intuition, now demonstrated as exact numbers rather than metaphor.
+
 ---
 
 ## RMSProp — Adaptive Learning Rate
@@ -219,6 +284,51 @@ for t, g in enumerate([0.6, 0.4], start=1):
     w -= lr * m_hat / (v_hat**0.5 + eps)
     print(f"step {t}: w={w:.4f}")   # step 1: w=0.9000   step 2: w=0.8030 — matches by hand
 ```
+
+### Deriving the Bias-Correction Term From First Principles
+
+The Q&A section asserts that `m/(1-β₁ᵗ)` corrects for the zero initialization —
+here is the actual derivation, unrolling the recursion to see exactly where the
+`1-β^t` factor comes from.
+
+```
+Definition:  m_t = β·m_{t-1} + (1-β)·g_t,   with m_0 = 0
+
+Unroll the recursion:
+  m_1 = β·m_0 + (1-β)g_1 = (1-β)g_1
+  m_2 = β·m_1 + (1-β)g_2 = β(1-β)g_1 + (1-β)g_2
+  m_3 = β·m_2 + (1-β)g_3 = β²(1-β)g_1 + β(1-β)g_2 + (1-β)g_3
+
+By induction, the general pattern is:
+  m_t = (1-β) Σ_{i=1}^{t} β^{t-i} g_i
+
+Now take the expectation, ASSUMING the true gradient is roughly stationary
+(E[g_i] ≈ g for all i, a reasonable local approximation):
+  E[m_t] = (1-β) Σ_{i=1}^t β^{t-i} · g = g·(1-β)·Σ_{i=1}^t β^{t-i}
+
+The sum Σ_{i=1}^t β^{t-i} is a finite geometric series with t terms, ratio β:
+  Σ_{i=1}^t β^{t-i} = β^{t-1} + β^{t-2} + ... + β^0 = (1-β^t)/(1-β)
+
+Substitute back:
+  E[m_t] = g·(1-β)·(1-β^t)/(1-β) = g·(1-β^t)
+
+So:  E[m_t] = g × (1-β^t)     — the raw moving average is biased LOW by exactly
+                                the factor (1-β^t), not by some vague "early
+                                steps are off" hand-wave.
+
+To recover an UNBIASED estimate, divide by that exact factor:
+  m̂_t = m_t / (1-β^t)   ⟹   E[m̂_t] = g·(1-β^t)/(1-β^t) = g          ✓ unbiased
+```
+
+**Numerical check at t=1, β=0.9:** `1-β^1 = 0.1`. If the true gradient is g=0.6
+(constant), `m_1 = (1-0.9)×0.6 = 0.06` — the raw estimate reports 0.06 when the truth
+is 0.6, a 10x underestimate, exactly matching `1/(1-β^1) = 1/0.1 = 10`. This is why the
+worked Adam example earlier divides `m=0.0600` by `0.1` to get `m̂=0.600` — that's not
+an approximation, it's the exact correction this derivation predicts. At t=10,
+`1-0.9^10 = 1-0.3487 = 0.6513`, so the correction factor shrinks to `1/0.6513≈1.535` —
+still meaningfully correcting, but far less than the 10x correction at t=1. By t=100,
+`0.9^100 ≈ 2.66e-5`, so the correction factor is `≈1.0000266` — effectively gone, exactly
+as the asymptotic claim `β^t→0` predicted.
 
 ### Why Adam Wins by Default
 
@@ -428,6 +538,173 @@ reproducibility: `torch.manual_seed(42)`, `np.random.seed(42)`, `torch.backends.
 But some variation is expected and acceptable — always run multiple seeds and report mean ± std.
 Large variation suggests high variance in the optimization landscape (e.g., learning rate too
 large, model too complex for dataset size).
+
+---
+
+## Failure Modes & Production War Stories
+
+**1. Switching from Adam (lr=1e-3) to plain SGD with the SAME learning rate caused immediate divergence to NaN within 5 steps.**
+A team copied a config from an Adam-tuned model to an SGD-based one, keeping
+`lr=1e-3`, assuming "the lr is the lr." Root cause: Adam's effective per-parameter
+step size is `lr × m̂/(√v̂+ε)`, which is roughly `lr × sign(gradient)` in magnitude once
+warmed up (since `m̂/√v̂` is normalized to O(1) by construction) — so Adam at lr=1e-3
+takes steps of size ~1e-3 regardless of raw gradient magnitude. Plain SGD takes steps
+of size `lr × |gradient|` directly — if raw gradients were O(10) (common in
+un-normalized early layers), SGD's actual step was `1e-3 × 10 = 1e-2`, 10x larger than
+intended, compounding across layers until weights blew up. Diagnosis: printing raw
+gradient norms (not just loss) showed values in the 5-50 range, far larger than Adam's
+normalized ~1 scale had been hiding. Fix: SGD typically needs lr an order of magnitude
+or two LARGER than Adam for the same problem (e.g., SGD lr=0.01-0.1 vs Adam lr=1e-3-3e-4)
+— the two are not interchangeable at the same numeric lr value.
+
+**2. A OneCycleLR schedule with `max_lr` copied from a different model architecture caused loss to spike by 400% exactly at the peak of the cycle, then recover.**
+Root cause: `max_lr` is architecture- and batch-size-dependent (it's roughly the
+largest lr the specific loss landscape can tolerate without diverging), and the team
+reused a `max_lr=0.01` tuned for a smaller model on a 3x-larger model with the same
+batch size. At the schedule's peak (around 30-40% through training for the default
+warmup fraction), the lr briefly exceeded the new model's stability threshold, causing
+a transient loss spike from 0.8 to ~4.0 before the cosine-decay half of the cycle
+brought lr back down and the model recovered. Diagnosis: the spike's TIMING (aligned
+exactly with the scheduler's documented peak-lr point, not random) was the giveaway —
+random instability wouldn't line up with a scheduler's known peak. Fix: ran the
+learning-rate range test (gradually increasing lr over a few hundred steps, plotting
+loss vs lr) on the new architecture specifically, and set `max_lr` to roughly 1/10th of
+the lr where loss started visibly diverging in that test.
+
+**3. Gradient clipping with `max_norm=1.0` silently masked a real exploding-gradient bug for 3 weeks, until a different bug surfaced the same underlying issue.**
+Gradient clipping is a safety net, not a fix — it caps the SYMPTOM (large gradient
+norm) without addressing the CAUSE (in this case, a missing normalization layer after
+a newly added skip connection that let activation magnitudes grow across residual
+blocks). Because clipping kept the loss curve looking "fine," the underlying
+instability went unnoticed. Diagnosis: only surfaced when the team disabled clipping
+for an ablation study and watched the loss immediately go to NaN within 20 steps —
+proving the model was on the edge of instability the entire time, just papered over.
+Fix: added a normalization layer at the point the residual connection joined the main
+path; after the fix, gradient norms stayed under 2.0 naturally, and clipping (still
+kept as a safety net at max_norm=5.0) never actually triggered during normal training.
+
+**4. Reducing batch size from 256 to 32 without adjusting the learning rate caused training to become 8x noisier and take 3x longer to reach the same validation loss.**
+Root cause: gradient noise (variance of the mini-batch gradient estimate around the
+true full-batch gradient) scales as `1/batch_size` — going from 256 to 32 is an 8x
+reduction in batch size, which increases gradient variance by roughly 8x (the standard
+error of the mean scales as `1/√n`, so variance scales as `1/n`). The SAME learning
+rate that was appropriately sized for 256's lower-variance gradients was now too
+aggressive relative to the noisier 32-batch gradients, causing more oscillation and
+slower net progress despite more frequent updates. Diagnosis: plotting loss curves for
+both batch sizes on the same x-axis (wall-clock time, not steps) showed the batch-32
+run visibly noisier with larger local fluctuations. Fix: applied the square-root
+scaling heuristic, reducing lr by `√8 ≈ 2.83x` when reducing batch size by 8x
+(alternative heuristics use linear scaling in the opposite direction — going up in
+batch size — but sqrt scaling is the more commonly validated rule when going down).
+
+**5. AdamW's weight decay was silently 100x too strong after a naive migration from Adam + L2 regularization, causing severe underfitting.**
+Adam (with L2 regularization added to the loss, the older/incorrect approach) and
+AdamW (proper decoupled weight decay) use the `weight_decay` HYPERPARAMETER differently
+— in the older Adam+L2 approach, the effective decay strength gets divided by
+`(√v̂+ε)` along with the gradient (an unintended side effect of how L2 was bolted onto
+Adam), while AdamW applies decay directly and independently of the adaptive
+denominator. A team migrated a `weight_decay=0.01` value tuned for old-style Adam+L2
+directly into `AdamW(weight_decay=0.01)`, not realizing the same numeric value now
+applied roughly 100x more aggressively for parameters with small `√v̂` (common for
+well-conditioned parameters late in training). Diagnosis: weight norms collapsed
+toward zero over training (`model.parameters()` L2 norm plotted per epoch showed
+monotonic shrinkage far beyond the L2-in-loss baseline), and training loss plateaued
+far above the achievable minimum. Fix: re-tuned weight_decay from scratch for AdamW
+(typically needs to be re-searched, not copied) — found 1e-4 was the right order of
+magnitude for this model, not 1e-2.
+
+---
+
+## Interview-Level Drills
+
+### D1. Derive the exact instability condition for plain gradient descent on a 1-D quadratic `L(w) = ½c·w²`, and connect it to the ravine example in this lesson.
+
+**Answer:** The gradient is `∇L = c·w`, so the update is `w ← w - lr·c·w = (1-lr·c)·w`.
+After t steps, `w_t = (1-lr·c)^t · w_0`. This converges to 0 (the minimum) if and only
+if `|1-lr·c| < 1`, i.e. `0 < lr·c < 2`, i.e. `lr < 2/c`. If `lr·c > 1` (but still < 2),
+the sequence OVERSHOOTS the minimum every step (sign flips) but still converges,
+shrinking by a factor of `|1-lr·c|` each step — exactly the `0.25` shrinkage factor
+observed for w2 in the ravine example (`lr·c = 0.05×25 = 1.25`, so
+`|1-1.25|=0.25`). If `lr·c > 2`, `|1-lr·c|>1` and the sequence diverges — this is the
+precise boundary between "oscillating but converging" (as in the worked example) and
+"diverging to infinity." In a multi-dimensional ravine, each direction has its OWN
+effective curvature c, so a single lr that's safe for the shallow direction
+(`lr < 2/c_shallow`) can be dangerously close to or past the instability boundary for
+the steep direction (`lr·c_steep` near or above 2) — this is precisely why a single
+global learning rate struggles on ill-conditioned surfaces, motivating momentum and
+per-parameter adaptive methods.
+
+### D2. Why does Adam sometimes generalize worse than SGD+Momentum despite converging faster, and what evidence would you look for to confirm this is actually happening in your model?
+
+**Answer:** One well-supported hypothesis is that Adam's per-parameter adaptive
+scaling (`update ∝ g/√v̂`) effectively normalizes away curvature information that plain
+SGD's uniform step size respects — Adam can take large steps in directions of small
+but consistent gradient (small v̂), which can settle into "sharp" minima (high
+curvature, narrow basins) that fit training data well but generalize less robustly
+than the "flatter" minima SGD tends to find when curvature differences naturally slow
+its progress in sharp directions. Evidence to look for: (1) a persistent train/val gap
+that's larger for the Adam-trained model at equal training loss (not just equal
+epochs); (2) plotting the trace or largest eigenvalue of the loss Hessian (or a cheap
+proxy: sensitivity of loss to small random weight perturbations) at the found minimum —
+a sharper minimum shows loss increasing faster under small perturbations; (3) directly
+comparing final validation performance of Adam vs SGD+Momentum+cosine-schedule trained
+for the SAME wall-clock/epoch budget, which is the empirical test that actually
+matters, since the theoretical sharp/flat-minima story is suggestive but not the
+complete picture.
+
+### D3. What specifically breaks about gradient-based optimization at very large batch sizes (e.g., 32,000+), and what's the standard mitigation?
+
+**Answer:** As batch size grows, the mini-batch gradient converges to the true
+full-batch gradient (variance shrinks as `1/batch_size`), which sounds purely
+beneficial — but it removes the beneficial NOISE that helps SGD escape sharp minima
+and saddle points early in training, and empirically, very large batches need a
+correspondingly larger learning rate to make comparable progress per epoch (since each
+step is more "confident" but there are fewer steps per epoch) — yet naively scaling lr
+linearly with batch size (the standard heuristic, lr ∝ batch_size) causes instability
+in the first few iterations, when weights are randomly initialized and gradients are
+least trustworthy. The standard mitigation is LR WARMUP: start with a small lr for the
+first several hundred/thousand steps regardless of the eventual target lr, then ramp
+up to the batch-size-scaled target — this is precisely why warmup schedules become
+essential (not just nice-to-have) specifically in large-batch, large-model training
+regimes (this is also why "Warmup + Cosine (The Transformer Standard)" earlier in this
+lesson is universal for large-batch transformer pretraining specifically, not smaller
+models trained with small batches).
+
+### D4. Your loss decreases smoothly for 200 epochs, then suddenly spikes to 5x its previous value at epoch 201, and never fully recovers even though nothing in the schedule or data changed at that point. What's the first thing you check?
+
+**Answer:** First check whether ANY scheduled event happens to land near epoch 201 —
+even if you believe "nothing changed," check the learning rate value itself at that
+exact epoch (schedulers can have off-by-one boundary issues, or a `CosineAnnealingLR`
+restart if `T_max` was miscalculated to restart there) and check for any data-loader
+epoch-boundary effect (e.g., a shuffle seed reset, or a specific "hard" batch of
+outliers that happens to land in that position due to a fixed shuffle order). Second,
+check weight/gradient norms in the epochs immediately preceding 201 — a spike that
+"never fully recovers" (as opposed to a transient spike-and-recover, as in war story
+#2) suggests weights crossed into a qualitatively different, harder-to-escape region
+of the loss landscape (e.g., a very sharp local structure, or a numerical instability
+that partially corrupted a normalization layer's running statistics if using batch
+norm) — checking `bn.running_mean`/`running_var` for sudden jumps is a concrete,
+specific check for that particular mechanism, since batch norm statistics update via
+their own momentum term and can develop their own instability independent of the
+optimizer's gradients.
+
+### D5. Prove that RMSProp's update rule is scale-invariant to a constant rescaling of the loss function, while plain SGD is not, and explain why this property matters in practice.
+
+**Answer:** Suppose the loss is rescaled: `L' = k·L` for constant `k>0`. Then the
+gradient rescales identically: `g' = k·g`. Plain SGD's update is `w ← w - lr·g' =
+w - lr·k·g` — the effective step size is scaled by `k`, so doubling the loss scale
+doubles every SGD step, requiring you to re-tune `lr` by `1/k` to compensate. RMSProp's
+update is `w ← w - lr·g'/√(s'+ε)` where `s' = β·s'_{prev} + (1-β)(g')² = k²·s`
+(assuming steady state, s scales by k² since it's an average of squared gradients).
+So the update becomes `lr·k·g/√(k²·s+ε) ≈ lr·k·g/(k·√s) = lr·g/√s` — the `k` cancels
+(exactly, when ε is negligible relative to k²s), making RMSProp's step SIZE
+INDEPENDENT of the loss scale `k`. This matters practically because it means RMSProp
+(and Adam, which inherits this property) is far less sensitive to how you scale your
+loss function (e.g., choosing sum vs mean over the batch, or choosing to weight
+different loss terms by arbitrary constants in a multi-task setup) — plain SGD would
+require re-tuning `lr` every time such a scale changes, while Adam/RMSProp
+self-normalize away much of that sensitivity, which is one more reason they're the
+more forgiving default for quick experimentation.
 
 ---
 

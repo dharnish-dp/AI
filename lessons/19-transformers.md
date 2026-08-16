@@ -158,6 +158,99 @@ class PositionalEncoding(nn.Module):
 Modern LLMs use **Rotary Position Embedding (RoPE)** instead — encodes relative positions
 directly into attention. Used in LLaMA, GPT-NeoX. Better for long contexts.
 
+### Deriving "PE(pos+k) Is a Linear Function of PE(pos)"
+
+The lesson claims this property but stating it isn't the same as proving it — and the
+proof is what tells you *why* sinusoidal encodings let attention learn relative-position
+patterns at all.
+
+For frequency index i, define `ωᵢ = 1/10000^(2i/d)`. The encoding for dimension pair
+`(2i, 2i+1)` at position `pos` is `[sin(pos·ωᵢ), cos(pos·ωᵢ)]`. Using the angle-addition
+identities:
+```
+sin((pos+k)ωᵢ) = sin(pos·ωᵢ)cos(k·ωᵢ) + cos(pos·ωᵢ)sin(k·ωᵢ)
+cos((pos+k)ωᵢ) = cos(pos·ωᵢ)cos(k·ωᵢ) - sin(pos·ωᵢ)sin(k·ωᵢ)
+```
+Writing this as a matrix acting on the pair `[sin(pos·ωᵢ), cos(pos·ωᵢ)]`:
+```
+[PE(pos+k,2i)  ]   [ cos(kωᵢ)   sin(kωᵢ)]   [PE(pos,2i)  ]
+[PE(pos+k,2i+1)] = [-sin(kωᵢ)   cos(kωᵢ)] · [PE(pos,2i+1)]
+                       └──────────── Mₖ, depends only on k ──────────┘
+```
+`Mₖ` is a **rotation matrix by angle `k·ωᵢ`**, and critically it does not depend on `pos` —
+only on the offset `k`. This is the exact sense in which "PE(pos+k) is a linear function of
+PE(pos)": for any fixed relative offset k, the same matrix Mₖ maps every position's
+encoding to the encoding k steps later, giving the attention mechanism a consistent linear
+operator it can in principle learn to detect for any relative distance.
+
+**Hand-computed numeric example.** d_model=4 (two frequency pairs), `ω₀ = 1/10000^0 = 1`,
+`ω₁ = 1/10000^(2/4) = 1/100 = 0.01`. Compute PE at pos=3 and pos=5 (k=2):
+```
+PE(3) = [sin(3), cos(3), sin(0.03), cos(0.03)] = [0.14112, -0.98999, 0.029996, 0.99955]
+PE(5) = [sin(5), cos(5), sin(0.05), cos(0.05)] = [-0.95892, 0.28366, 0.049979, 0.99875]
+```
+Now verify PE(5) via `M₂` instead of recomputing sin/cos from scratch. For the first
+frequency pair (ω₀=1, k=2): angle = 2 rad, `cos(2)=-0.41615`, `sin(2)=0.90930`:
+```
+M₂·[0.14112, -0.98999] :
+  new₀ = cos(2)·0.14112 + sin(2)·(-0.98999) = -0.41615·0.14112 + 0.90930·(-0.98999)
+       = -0.05873 - 0.90021 = -0.95894      ✓ matches sin(5) = -0.95892 (rounding)
+  new₁ = -sin(2)·0.14112 + cos(2)·(-0.98999) = -0.90930·0.14112 + (-0.41615)·(-0.98999)
+       = -0.12834 + 0.41199 = 0.28365       ✓ matches cos(5) = 0.28366
+```
+For the second frequency pair (ω₁=0.01, k=2): angle = 0.02 rad, `cos(0.02)=0.99980`,
+`sin(0.02)=0.019999`:
+```
+M₂·[0.029996, 0.99955] :
+  new₀ = 0.99980·0.029996 + 0.019999·0.99955 = 0.029990 + 0.019990 = 0.049980   ✓ ≈ sin(0.05)
+  new₁ = -0.019999·0.029996 + 0.99980·0.99955 = -0.000600 + 0.99935 = 0.99875   ✓ = cos(0.05)
+```
+Both frequency pairs confirm: the *same rotation angle k·ωᵢ*, applied via a *fixed* matrix,
+carries PE(3) exactly to PE(5) — with no dependence on the starting position 3 whatsoever.
+
+### Rotary Position Embedding (RoPE) — Derived From the Same Rotation Idea
+
+RoPE takes the rotation-matrix insight above and applies it **directly to Q and K**
+(rather than adding a separate positional vector to the embedding). For a 2D subspace of Q
+and K, rotate each by an angle proportional to its own position:
+```
+q'ₘ = R(mθ)·qₘ            k'ₙ = R(nθ)·kₙ            where R(φ) = [[cosφ, sinφ], [-sinφ, cosφ]]
+```
+The attention score is the dot product `q'ₘ·k'ₙ = qₘᵀR(mθ)ᵀR(nθ)kₙ`. Rotation matrices are
+orthogonal (`R(φ)ᵀ = R(-φ)`) and compose additively (`R(a)R(b) = R(a+b)`), so:
+```
+R(mθ)ᵀR(nθ) = R(-mθ)R(nθ) = R((n-m)θ)
+```
+Therefore `q'ₘ·k'ₙ = qₘᵀR((n-m)θ)kₙ` — **the score depends only on the relative offset
+(n-m), never on the absolute positions m or n themselves.** This is strictly stronger than
+sinusoidal PE's property above (which only guarantees a *consistent linear operator exists*
+per offset) — RoPE guarantees the attention *score itself* is a function of relative
+position only, baked directly into the dot product rather than left for attention to
+discover from an additive signal.
+
+### Edge Case — Extrapolation Failure Beyond the Trained Context Length
+
+Sinusoidal (and rotary) position functions are mathematically defined for *any* integer
+position — there's no hard cutoff in the formula. But a model trained exclusively on
+sequences up to, say, 4,096 tokens has only ever seen **relative offsets up to 4,095** in
+its attention patterns. At evaluation time on an 8,192-token sequence, positions can be
+8,191 apart — a relative offset **2× larger than anything seen in training**.
+
+The failure isn't a numerical error (sin/cos are perfectly well-defined at position 8,000)
+— it's a distributional one: the network's learned attention behavior for large relative
+offsets was fit to a range it never actually observed, so it has to *extrapolate* rather
+than interpolate. Empirically, this class of model shows measurably degraded perplexity
+past the training context length — a jump that can be dramatic (multiple times worse) right
+around the trained context boundary, then continuing to degrade further out. The standard
+mitigation, **position interpolation**, rescales position indices by the ratio of trained
+to target length before computing angles — e.g. for a model trained at 4,096 and evaluated
+at 8,192, every position `p` is replaced with `p × (4096/8192) = p × 0.5`, so the *largest*
+relative offset the rotation angles ever see is still within the range the model was
+trained on, even though the sequence itself is twice as long. This works because it keeps
+every angle argument inside the trained distribution — at the cost of finer-grained
+positions being slightly less distinguishable (a tradeoff the model tolerates far better
+than true out-of-distribution extrapolation).
+
 ---
 
 ## The Feed-Forward Network
@@ -321,6 +414,14 @@ print(tokenizer.decode(tokens['input_ids']))  # "Hello, I'm learning transformer
 - Encoder-only (BERT): bidirectional, for understanding; Decoder-only (GPT): causal, for generation
 - HuggingFace: 10 lines to load, tokenize, and run any pretrained model
 - Always use BPE tokenization: handles any text including unseen words
+- Sinusoidal PE's "linear function of position" property follows from angle-addition
+  identities: `PE(pos+k)` is `Mₖ·PE(pos)` for a rotation matrix `Mₖ` that depends only on
+  the offset k, never on the absolute position
+- RoPE goes further — rotating Q and K directly makes the *attention score itself*
+  `qₘᵀR((n-m)θ)kₙ` a function of relative position only, via `R(a)ᵀR(b)=R(b-a)`
+- Absolute positional schemes extrapolate poorly past their trained context length because
+  large relative offsets are out-of-distribution; position interpolation (rescaling indices
+  by trained/target length ratio) is the standard fix
 
 ---
 
@@ -367,6 +468,157 @@ and each new token must be predicted from only what has been generated so far.
 A model that sees future tokens during training can't function correctly when future
 tokens are absent during inference. GPT uses causal masking specifically to match
 training-time behavior (no future tokens available) with generation-time constraints.
+
+---
+
+## Failure Modes & Production War Stories
+
+- **Silent quality collapse from context length exceeding training range.** A support-chat
+  summarization model trained with `max_seq_len=2048` was deployed against conversations
+  that regularly ran to 5,000+ tokens (truncated to fit at 2048 during training, but not at
+  inference since "surely longer context can only help"). Summary quality degraded sharply
+  for the longest 20% of conversations — measured via a 0.31 drop in ROUGE-L versus
+  in-distribution-length conversations. Root cause: absolute positional encodings had never
+  seen relative offsets beyond ~2,047 during training; at 5,000 tokens the model was
+  extrapolating attention patterns to relative distances more than double anything it had
+  learned. Diagnosed by bucketing evaluation examples by input length and plotting metric
+  vs. length — a clear cliff appeared right at the training context boundary. Fix: applied
+  position interpolation (rescaling indices by `2048/5000 ≈ 0.41`) as a stop-gap, then
+  scheduled a proper fine-tune at the longer context length.
+
+- **Embedding scale mismatch after removing the `√d_model` multiply during a refactor.** A
+  from-scratch Transformer's encoder computed `x = self.embedding(x) * math.sqrt(d_model)`
+  before adding positional encoding — a refactor accidentally dropped the multiply. For
+  d_model=512, `√512≈22.6`, so embeddings that should have had a magnitude comparable to
+  the positional encoding (values bounded in [-1,1]) were instead ~22.6× smaller than
+  intended, meaning the (unscaled) positional signal completely dominated the (now
+  relatively tiny) token identity signal after the addition. Training loss barely moved
+  for several thousand steps (the model essentially couldn't distinguish tokens). Diagnosed
+  by comparing the L2 norm of the embedding output versus the positional encoding output
+  right before their sum — normally comparable in magnitude, here off by more than an order
+  of magnitude. Fix: restored the `* math.sqrt(d_model)` scaling.
+
+- **Post-norm Transformer diverging without warmup, mistaken for a learning-rate bug.** A
+  team implementing the "original 2017 paper" post-norm architecture used a constant
+  learning rate of 3e-4 (a value that works fine for the pre-norm models they'd trained
+  before) and saw loss diverge to NaN within the first 200 steps. Root cause: post-norm's
+  residual path has LayerNorm *after* the addition (`LayerNorm(x + Sublayer(x))`), so early
+  in training — before Sublayer's output is well-scaled — the normalization can amplify
+  large, poorly-scaled updates rather than damping them, unlike pre-norm where the residual
+  stream itself is never renormalized and gradients have an unobstructed path. Diagnosed by
+  comparing gradient norms in the first 50 steps between the working pre-norm baseline and
+  the diverging post-norm run — the post-norm run's gradient norm grew by roughly 3 orders
+  of magnitude before NaN. Fix: added the several-thousand-step linear learning-rate warmup
+  the original paper specifies (which pre-norm models are largely robust without).
+
+- **Tokenizer mismatch between training and serving causing garbled input.** A production
+  inference service loaded `AutoTokenizer.from_pretrained("gpt2")` while the model itself
+  had been fine-tuned with a custom-extended vocabulary (added domain-specific tokens,
+  vocab size grown from 50,257 to 50,300). The base GPT-2 tokenizer silently mapped the
+  43 new tokens to `<unk>` or fell back to byte-level fragments instead of the intended
+  single tokens, producing subtly different token sequences than training saw for any input
+  containing domain vocabulary. Model outputs on those inputs were noticeably worse than
+  validation-time quality, despite validation using the correct tokenizer. Diagnosed by
+  comparing `tokenizer(text)['input_ids']` between the training-time tokenizer artifact and
+  the one loaded in production — they differed for any input containing the added
+  vocabulary. Fix: always version and ship the exact tokenizer artifact alongside model
+  weights (same directory, loaded together), never re-derive it from a generic checkpoint
+  name.
+
+- **FFN acting as an unintended bottleneck after a d_ff reduction to save memory.** To fit a
+  larger batch size, a team reduced `d_ff` from the standard `4×d_model` (2048 for
+  d_model=512) down to `1×d_model` (512) without re-validating downstream quality.
+  Validation loss increased measurably (perplexity roughly 12% worse) versus the 4×
+  baseline at matched training steps. Root cause: the FFN is the model's primary source of
+  per-position non-linear capacity (attention only mixes/re-weights existing
+  representations; it doesn't add new nonlinear transformation capacity per token) — cutting
+  its hidden width by 4× removed a large fraction of that capacity. Diagnosed by an ablation
+  sweep across `d_ff ∈ {512, 1024, 2048, 4096}` holding everything else fixed, which showed
+  perplexity improving monotonically with `d_ff` up to the standard 4× point and then
+  plateauing. Fix: kept `d_ff=4×d_model` and found the memory budget elsewhere (activation
+  checkpointing) instead of cutting FFN width.
+
+---
+
+## Interview-Level Drills
+
+### D1. Derive why sinusoidal positional encoding allows attention to learn relative-position patterns, and show the derivation with the matrix that makes it work.
+
+**Answer:** For frequency `ωᵢ`, `PE(pos+k,2i)=sin((pos+k)ωᵢ)` and
+`PE(pos+k,2i+1)=cos((pos+k)ωᵢ)`. Angle-addition identities expand these into
+`sin(pos·ωᵢ)cos(k·ωᵢ)+cos(pos·ωᵢ)sin(k·ωᵢ)` and
+`cos(pos·ωᵢ)cos(k·ωᵢ)-sin(pos·ωᵢ)sin(k·ωᵢ)` respectively, which is exactly the matrix-vector
+product `Mₖ·[sin(pos·ωᵢ), cos(pos·ωᵢ)]` where `Mₖ = [[cos(kωᵢ), sin(kωᵢ)], [-sin(kωᵢ),
+cos(kωᵢ)]]`. Since `Mₖ` depends only on `k`, not on `pos`, the *same* linear map converts
+any position's encoding to the encoding k steps ahead — giving a linear attention head
+(Q, K are themselves linear projections) a mechanism to detect "this key is k positions
+after this query" consistently across the whole sequence, rather than having to learn a
+separate ad-hoc pattern for every absolute position pair.
+
+### D2. Derive why RoPE's attention score depends only on relative position, and contrast this with sinusoidal PE's guarantee.
+
+**Answer:** RoPE rotates Q and K per-position: `q'ₘ=R(mθ)qₘ`, `k'ₙ=R(nθ)kₙ`. The attention
+score `q'ₘ·k'ₙ = qₘᵀR(mθ)ᵀR(nθ)kₙ`. Rotation matrices satisfy `R(φ)ᵀ=R(-φ)` (orthogonality)
+and compose additively `R(a)R(b)=R(a+b)`, so `R(mθ)ᵀR(nθ)=R(-mθ)R(nθ)=R((n-m)θ)`, giving
+`q'ₘ·k'ₙ = qₘᵀR((n-m)θ)kₙ` — a function of `n-m` alone. This is a *stronger* guarantee than
+sinusoidal PE: sinusoidal PE only guarantees a consistent linear relationship *exists*
+between encodings at a fixed offset, leaving it to attention's learned Q/K projections to
+actually exploit that structure; RoPE bakes the relative-position dependence directly into
+the score computation, with no learning required to achieve it.
+
+### D3. A model trained with 4,096-token context is evaluated at 8,192 tokens and shows a sharp perplexity increase right past 4,096. What's the mechanism, and what's the standard fix?
+
+**Answer:** Every relative offset the model's attention patterns were fit to during
+training is bounded by the training context length (max offset ≈ 4,095). At 8,192 tokens,
+relative offsets up to 8,191 occur — more than double anything seen in training — so the
+model must extrapolate its learned attention-vs-offset behavior into an out-of-distribution
+regime, which degrades sharply rather than gracefully because there's no guarantee the
+learned function generalizes smoothly beyond its fitted range. The standard fix, position
+interpolation, rescales every position index by the ratio of trained to target length
+(here `4096/8192=0.5`) before computing positional angles, so the largest angle argument
+the model ever sees stays within the range it was trained on — trading finer positional
+resolution for staying in-distribution.
+
+### D4. Why does removing the `√d_model` scaling on token embeddings (before adding positional encoding) hurt training, and how would you detect it happened?
+
+**Answer:** Sinusoidal positional encoding values are bounded in `[-1,1]` regardless of
+`d_model`, while raw embedding vectors from a standard initialization have a magnitude that
+doesn't automatically match that scale. The `√d_model` multiply (22.6× for d_model=512) is
+specifically there to bring the embedding's magnitude up to a comparable scale to the
+positional encoding before they're summed — without it, the positional signal can dominate
+the sum and the token-identity signal becomes relatively negligible, effectively starving
+the model of information about *which* token is at each position. Detection: compare the
+L2 norm of the embedding output to the L2 norm of the positional encoding immediately
+before their addition — they should be roughly comparable in scale (same order of
+magnitude); if the embedding norm is much smaller, the scaling is missing or misapplied.
+
+### D5. Why does post-norm typically require learning-rate warmup while pre-norm often doesn't, mechanistically?
+
+**Answer:** Post-norm computes `LayerNorm(x + Sublayer(x))` — the normalization is applied
+*after* the residual addition, so the residual stream itself is never protected from
+whatever scale `Sublayer(x)` happens to produce; early in training, with randomly
+initialized weights, `Sublayer(x)` can be poorly scaled, and passing a poorly-scaled sum
+through LayerNorm can produce large, unstable gradients that compound layer over layer.
+Pre-norm computes `x + Sublayer(LayerNorm(x))` — the input to each sublayer is always
+freshly normalized regardless of how earlier layers are behaving, and critically the
+residual stream `x` itself bypasses normalization entirely, giving gradients a direct,
+un-renormalized path back to early layers from step one. Warmup mitigates post-norm's
+instability by keeping updates small while the network's internal scales settle; pre-norm's
+architecture removes most of the need for that safety margin by construction.
+
+### D6. Your FFN dimension was cut from 4× to 1× d_model to save memory, and perplexity got measurably worse. What's the mechanistic explanation, and what would you check before assuming "smaller is always more efficient"?
+
+**Answer:** Multi-head attention's core operation is a weighted re-combination of existing
+value vectors — it moves and mixes information across positions but (per position) applies
+no new nonlinear transformation beyond the attention weights themselves. The FFN is the
+sublayer that applies a genuine nonlinear transformation (`Linear → GELU → Linear`)
+independently to each position's representation, and its hidden width `d_ff` controls how
+much capacity that transformation has. Cutting `d_ff` from 4× to 1× d_model removes roughly
+75% of that specific capacity. Before assuming a smaller FFN is a free efficiency win,
+run an ablation across a few `d_ff` values holding everything else (layers, heads,
+d_model, training steps) fixed, and check whether the loss/perplexity curve is still
+improving at the larger sizes — if performance is still climbing at 4×, cutting to 1× is
+very likely leaving quality on the table rather than trimming genuine excess capacity.
 
 ---
 

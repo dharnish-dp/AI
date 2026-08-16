@@ -113,6 +113,109 @@ Still has vanishing gradient problem for large |z|.
 
 ---
 
+## Worked Example: One Full Forward + Backward Pass, By Hand
+
+Take the smallest possible network that can solve XOR-like problems: 2 inputs,
+1 hidden layer of 2 neurons (ReLU), 1 output neuron (sigmoid). Use one training
+example, `x = [1, 0]`, `y = 1`, and small fixed weights so every number is checkable.
+
+```
+Weights (chosen, not random, so the arithmetic is followable):
+  W1 = [[0.5, -0.3],     b1 = [0.1, 0.2]        (2 inputs → 2 hidden neurons)
+        [0.4,  0.6]]
+  W2 = [[0.7],           b2 = [-0.1]             (2 hidden → 1 output)
+        [-0.2]]
+
+FORWARD PASS
+  Z1 = x @ W1 + b1
+     = [1,0] @ [[0.5,-0.3],[0.4,0.6]] + [0.1,0.2]
+     = [1×0.5 + 0×0.4,  1×(-0.3) + 0×0.6] + [0.1, 0.2]
+     = [0.5, -0.3] + [0.1, 0.2]
+     = [0.6, -0.1]
+
+  A1 = ReLU(Z1) = [max(0,0.6), max(0,-0.1)] = [0.6, 0.0]
+       (second hidden neuron is already inactive for this input — worth tracking)
+
+  Z2 = A1 @ W2 + b2
+     = [0.6, 0.0] @ [[0.7],[-0.2]] + [-0.1]
+     = (0.6×0.7 + 0.0×(-0.2)) + (-0.1)
+     = 0.42 + (-0.1) = 0.32
+
+  A2 = sigmoid(0.32) = 1/(1+e^-0.32) = 1/(1+0.7261) = 1/1.7261 = 0.5793
+
+  L = -[y·log(A2) + (1-y)·log(1-A2)] = -[1×log(0.5793) + 0]
+    = -log(0.5793) = 0.5459
+
+BACKWARD PASS  (n=1 sample, so no /n averaging needed)
+  dZ2 = A2 - y = 0.5793 - 1 = -0.4207           (BCE + sigmoid shortcut, derived in Lesson 13)
+
+  dW2 = A1.T @ dZ2 = [0.6, 0.0].T × (-0.4207) = [[0.6×(-0.4207)], [0.0×(-0.4207)]]
+                   = [[-0.2524], [0.0000]]
+  db2 = dZ2 = -0.4207
+
+  dA1 = dZ2 @ W2.T = (-0.4207) × [0.7, -0.2] = [-0.2945, 0.0841]
+
+  dZ1 = dA1 * relu_grad(Z1) = [-0.2945, 0.0841] * [1 (since 0.6>0), 0 (since -0.1<0)]
+      = [-0.2945, 0.0000]
+      ↑ note the second hidden unit gets EXACTLY zero gradient — it was inactive
+        in the forward pass, so no error signal flows back through it at all,
+        for THIS training example (it may still get gradient from other examples
+        in the batch where its pre-activation is positive)
+
+  dW1 = x.T @ dZ1 = [1,0].T @ [-0.2945, 0.0000]
+      = [[1×(-0.2945), 1×0.0000], [0×(-0.2945), 0×0.0000]]
+      = [[-0.2945, 0.0000], [0.0000, 0.0000]]
+  db1 = dZ1 = [-0.2945, 0.0000]
+
+UPDATE (lr = 0.1)
+  W2 ← [[0.7],[-0.2]] - 0.1×[[-0.2524],[0.0000]] = [[0.7252],[-0.2000]]
+  b2 ← -0.1 - 0.1×(-0.4207) = -0.0579
+  W1 ← [[0.5,-0.3],[0.4,0.6]] - 0.1×[[-0.2945,0.0],[0.0,0.0]] = [[0.5295,-0.3],[0.4,0.6]]
+  b1 ← [0.1,0.2] - 0.1×[-0.2945,0.0] = [0.1295, 0.2000]
+```
+
+Every number here is reproducible with a calculator — this is the exact computation
+`nn.forward()` and `nn.backward()` perform internally, just for a batch instead of one row.
+
+## Edge Case: A Dead ReLU That Never Recovers
+
+Take the same architecture but with weights that push the second hidden neuron's
+pre-activation negative for EVERY input in the dataset, not just one — this is the
+condition for permanent death, not a one-off zero gradient.
+
+```
+Suppose after several bad updates, hidden neuron 2's row of W1 and its bias become:
+  W1[:,1] = [-2.0, -1.8],  b1[1] = -0.5
+
+For ALL four XOR inputs (0,0), (0,1), (1,0), (1,1):
+  Z1[:,1](0,0) = 0×(-2.0) + 0×(-1.8) + (-0.5) = -0.5   → ReLU = 0
+  Z1[:,1](0,1) = 0×(-2.0) + 1×(-1.8) + (-0.5) = -2.3   → ReLU = 0
+  Z1[:,1](1,0) = 1×(-2.0) + 0×(-1.8) + (-0.5) = -2.5   → ReLU = 0
+  Z1[:,1](1,1) = 1×(-2.0) + 1×(-1.8) + (-0.5) = -4.3   → ReLU = 0
+
+Every single input produces a negative pre-activation for this neuron →
+ReLU outputs exactly 0 for all four → relu_grad(Z1[:,1]) = 0 for all four →
+dZ1[:,1] = dA1[:,1] × 0 = 0 for every example in every future batch.
+
+Because dZ1[:,1] = 0 always, dW1[:,1] = x.T @ dZ1[:,1] = 0 always, and
+db1[1] = 0 always. The gradient update for this neuron's incoming weights is
+IDENTICALLY ZERO forever — W1[:,1] and b1[1] never change again, no matter how
+many more epochs you train. The neuron has died.
+```
+
+**Why this matters at scale:** in a wide layer (say 512 neurons) trained with too
+high a learning rate, it's common for 10–30% of ReLU neurons to die within the first
+few hundred steps — verified in practice by checking `(activations == 0).mean(axis=0)`
+per neuron after training and finding neurons that are 100% zero across the entire
+dataset (not just sparse — literally always zero). Fixes, in order of first thing to
+try: (1) lower the learning rate — large early updates are what push weights into the
+permanently-negative regime in the first place; (2) switch to Leaky ReLU
+(`f(z) = z if z>0 else 0.01z`) so the gradient is never exactly 0, giving dead-looking
+neurons a (small) path back to life; (3) check weight initialization scale — He init
+specifically is derived to keep the fraction of initially-dead neurons low.
+
+---
+
 ## Full Implementation From Scratch
 
 ```python
@@ -312,6 +415,82 @@ W = np.random.randn(n_in, n_out) * np.sqrt(2.0 / n_in)
 
 PyTorch initializes with Xavier/He by default. You rarely need to set this manually.
 
+### Deriving He Initialization From First Principles
+
+The goal: choose the variance of the initial weights so that the variance of
+activations neither shrinks toward 0 nor blows up toward ∞ as signal passes through
+many layers. Derive it layer by layer.
+
+```
+Setup: layer with n_in inputs, pre-activation z = Σᵢ wᵢxᵢ  (ignore bias, E[b]=0)
+Assume: weights wᵢ are i.i.d., mean 0, variance σ²_w
+        inputs xᵢ are i.i.d., mean 0, variance σ²_x, independent of weights
+
+Var(z) = Var(Σᵢ wᵢxᵢ)
+        = Σᵢ Var(wᵢxᵢ)                          (sum of independent terms)
+        = Σᵢ [E[wᵢ²]E[xᵢ²] - E[wᵢ]²E[xᵢ]²]        (variance of a product of independents)
+        = Σᵢ [σ²_w × σ²_x - 0]                    (means are 0, so cross term vanishes)
+        = n_in × σ²_w × σ²_x
+
+So: Var(z) = n_in × σ²_w × σ²_x
+```
+
+For this to satisfy `Var(z) = Var(x)` (signal variance preserved across the layer),
+we need `n_in × σ²_w = 1`, i.e. `σ²_w = 1/n_in`. This is Xavier/Glorot initialization
+— derived purely from "keep variance constant assuming a linear or symmetric activation."
+
+**Now redo it for ReLU specifically** — this is where the factor of 2 in He init comes from.
+ReLU zeros out roughly half its inputs (everything below 0). For a symmetric,
+zero-mean pre-activation z, `ReLU(z) = z` when z>0 (probability 0.5) and `0` otherwise.
+
+```
+Var(ReLU(z)) = E[ReLU(z)²] - E[ReLU(z)]²
+For z symmetric around 0: E[ReLU(z)] ≈ (small, treat as 0 for a first-order derivation)
+E[ReLU(z)²] = ∫ ReLU(z)² p(z) dz = ∫_{z>0} z² p(z) dz = ½ E[z²]   (half the mass, by symmetry,
+                                                                     contributes the same second
+                                                                     moment as the full symmetric z)
+So:  Var(ReLU(z)) ≈ ½ Var(z)
+```
+
+ReLU HALVES the variance every layer. To compensate and keep variance constant across
+a ReLU layer, we need the linear part to DOUBLE the variance before ReLU cuts it in half:
+
+```
+Want: Var(ReLU(z)) = Var(x)   (input variance preserved through linear+ReLU)
+Have: Var(ReLU(z)) ≈ ½ Var(z) = ½ × n_in × σ²_w × σ²_x
+
+Set  ½ × n_in × σ²_w × σ²_x = σ²_x
+ ⟹        n_in × σ²_w = 2
+ ⟹              σ²_w  = 2 / n_in
+
+ ⟹  W ~ N(0, 2/n_in)      i.e. std = √(2/n_in)   ← exactly He initialization
+```
+
+This is why the code uses `np.sqrt(2.0 / n_in)` — it is not a magic number, it's the
+exact factor that compensates for ReLU deterministically zeroing half the signal.
+
+### Numerical Check: Variance Explosion With the "BAD: ×10" Initialization
+
+Take a 5-layer network, each layer with n_in = 100, using the bad initialization
+`W ~ N(0,1) × 10` (so σ²_w = 100) instead of He's σ²_w = 2/100 = 0.02.
+
+```
+Var(z) at layer 1 = n_in × σ²_w × σ²_x = 100 × 100 × 1.0 = 10,000
+  std(z) = 100  →  sigmoid(±100) saturates completely (σ(100)=1.0000, σ(-100)≈0)
+  → EVERY neuron's gradient ∂σ/∂z = σ(1-σ) ≈ 1.0×(1-1.0) = 0.0000... exactly
+
+Compare to He init at the same layer:
+Var(z) = 100 × 0.02 × 1.0 = 2.0  →  std(z) ≈ 1.41 — pre-activations stay in the
+  range where sigmoid's gradient is meaningfully nonzero (σ(1.41)≈0.804,
+  gradient = 0.804×0.196 ≈ 0.158, healthy)
+```
+
+With the bad init, by layer 2 the already-saturated outputs get multiplied by another
+weight matrix with σ²_w=100, driving pre-activations even further into saturation —
+gradients underflow to exactly 0.0 in floating point within 2–3 layers. This is
+vanishing gradient caused entirely by initialization scale, independent of depth or
+activation choice.
+
 ---
 
 ## Summary
@@ -364,6 +543,142 @@ compute identical outputs because they received identical gradients. They all up
 same amount, maintaining identical values. Breaking: use random initialization. Another cause:
 very small gradients (vanishing gradient) — check if sigmoid is used throughout (use ReLU instead),
 or if learning rate is too small.
+
+---
+
+## Failure Modes & Production War Stories
+
+**1. A 6-layer MLP trained to exactly 0.6931 loss (ln 2) and never moved — all-zero weight init shipped by accident.**
+A refactor accidentally replaced `np.random.randn(n_in,n_out) * scale` with
+`np.zeros((n_in,n_out))` in a config-driven init path (the random branch was behind a
+flag that defaulted to `False`). Loss froze at exactly `-log(0.5) = 0.6931` — the loss
+of a model that always predicts probability 0.5 — because every neuron in every layer
+computed the identical value (all inputs to a zero-weight linear layer produce the same
+output regardless of x) and every neuron received the identical gradient, so all weights
+stayed tied together and centered at 0 forever. Diagnosis: the specific number 0.6931 is
+a fingerprint — always check it against `-log(0.5)` (binary) or `-log(1/k)` (k-class)
+whenever loss gets stuck early. Fix: one-line revert of the flag; added a unit test
+asserting `model.weights[0].std() > 1e-3` right after initialization.
+
+**2. A 20-layer sigmoid network's first 15 layers had gradients of magnitude 1e-12 — invisible in the loss curve for the first 50 epochs.**
+The loss curve looked like slow-but-real progress (it was — the last 5 layers were
+learning fine), which delayed diagnosis for days. Root cause: `0.25^15 ≈ 1.4e-9`, and
+combined with weight matrix scaling, the actual gradient reaching layer 1 was ~1e-12,
+below float32's useful precision relative to the weight magnitudes being updated (an
+update of `lr × 1e-12` on a weight of order 0.1 is a relative change of ~1e-11 per step
+— it would take longer than the age of the universe at that rate to move meaningfully).
+Diagnosis: logging `grad.abs().mean()` per layer (not just total loss) showed a 9-order-
+of-magnitude falloff from layer 20 to layer 1. Fix: replaced sigmoid with ReLU in all
+hidden layers; gradient magnitude at layer 1 became O(1e-2), and the model reached
+target accuracy in 8 epochs instead of never.
+
+**3. Batch size 1 during "debugging mode" produced wildly different gradients than batch size 256, and a team shipped the wrong learning rate.**
+An engineer debugged with `batch_size=1` (easier to trace by hand) using `lr=0.1`, saw
+stable training, and shipped `lr=0.1` unchanged for production `batch_size=256`. Root
+cause: gradient magnitude for MSE-style losses scales differently with batch composition
+— with batch_size=1 the gradient is the exact per-example gradient (high variance, but
+each step is "sized" for one example's error signal); with batch_size=256, the averaged
+gradient (as implemented via `dZ = dA/n`) is typically smoller in per-step "surprise" but
+far more consistent, and effectively needs a LARGER learning rate to move as fast per
+epoch, not the same one. Production training was 8x slower to converge than the debug
+run suggested. Fix: tuned lr separately per batch size using the linear-scaling
+heuristic (`lr_256 ≈ lr_1 × 256`, then reduced from there empirically since the heuristic
+over-corrects).
+
+**4. `relu_grad` implemented as `(z >= 0)` instead of `(z > 0)` caused a subtle but reproducible 0.3% accuracy gap versus a reference PyTorch implementation.**
+The from-scratch implementation defined the ReLU gradient at exactly z=0 as 1 (using
+`>=`) while PyTorch's ReLU gradient at z=0 is 0 (using `>`). Mathematically ReLU is not
+differentiable at exactly 0, so both are "valid" subgradient choices, but they don't
+match — and with many neurons landing exactly at z=0 after certain symmetric
+initializations, the aggregate effect was measurable. Diagnosis: a gradient-check
+utility (see Lesson 13) comparing numerical vs analytical gradients showed small but
+consistent discrepancies concentrated on rows where `Z1==0` exactly. Fix: matched the
+reference framework's convention (`z > 0`, not `z >= 0`) for exact reproducibility in
+side-by-side comparisons — day-to-day training outcomes were statistically unaffected,
+but reproducibility for debugging was restored.
+
+**5. He-initialized weights on a network with NO ReLU (all tanh) trained 3x slower than it should have.**
+A team copy-pasted `np.sqrt(2.0/n_in)` (He init, derived for ReLU's variance-halving
+property) into a network built entirely with tanh activations, which do NOT halve
+variance the way ReLU does. This overshoots the variance target derived for
+Xavier/tanh (`σ²_w = 1/n_in`), pushing early pre-activations into tanh's saturated
+regime (|z|>2, where tanh'(z) < 0.07) more often than the correctly-scaled network
+would. Diagnosis: plotting a histogram of first-layer pre-activations showed most mass
+outside [-1,1] where tanh is still near-linear, into the flat saturated tails. Fix:
+switched to `np.sqrt(1.0/n_in)` (Xavier) to match the activation function actually in
+use — training converged in the expected number of epochs.
+
+---
+
+## Interview-Level Drills
+
+### D1. Derive He initialization from scratch, including the exact origin of the factor of 2.
+
+**Answer:** Start from wanting `Var(z) = Var(x)` across a linear layer, where
+`z = Σ wᵢxᵢ` with i.i.d. zero-mean weights and inputs. Since weights and inputs are
+independent and zero-mean, `Var(z) = n_in·σ²_w·σ²_x` (derived by expanding
+`Var(Σ wᵢxᵢ) = Σ Var(wᵢxᵢ) = Σ [E[wᵢ²]E[xᵢ²] - 0] = n_in σ²_w σ²_x`). For a LINEAR
+layer, setting `Var(z)=Var(x)` requires `σ²_w = 1/n_in` (this alone is Xavier). For a
+layer followed by ReLU, ReLU zeros out the negative half of a zero-mean symmetric
+distribution, which (by symmetry, since `E[ReLU(z)²] = ½E[z²]` when z is symmetric
+around 0) HALVES the variance: `Var(ReLU(z)) ≈ ½Var(z)`. To counteract this halving and
+still end up with `Var(ReLU(z)) = Var(x)`, you need `Var(z) = 2Var(x)` going INTO the
+ReLU, which requires `σ²_w = 2/n_in`. The factor of 2 is not arbitrary — it is exactly
+the reciprocal of the fraction of pre-activation variance that ReLU preserves (½).
+
+### D2. Why does a network with only linear layers gain nothing from depth, even with 1000 layers?
+
+**Answer:** Composition of affine maps is itself an affine map: if layer i computes
+`h_i = W_i h_{i-1} + b_i`, then chaining N layers gives
+`h_N = W_N(W_{N-1}(...(W_1 x + b_1)...) + b_{N-1}) + b_N`, which expands to
+`h_N = (W_N W_{N-1}...W_1) x + (some combination of biases)` — a single matrix
+multiplied by x plus a single bias vector. No matter how large N is, the composed
+function is representable by ONE linear layer with weight matrix `W = W_N...W_1` and
+some bias — the representational capacity is exactly that of a single affine map, i.e.
+it cannot represent any function that a 1-layer network can't. The rank of W is also
+capped by `min(rank(W_1),...,rank(W_N))`, so stacking can never increase expressiveness,
+only (at best) preserve it or (in practice, due to compounding numerical/optimization
+issues) make it harder to reach.
+
+### D3. Your training loss decreases normally for the first 30 seconds, then flatlines at a value that's suspiciously close to `-log(1/n_classes)`. What's your first hypothesis and how do you confirm it?
+
+**Answer:** First hypothesis: the model has collapsed to predicting the uniform
+distribution over classes (i.e., its softmax output is ≈ `[1/k,...,1/k]` for every
+input, ignoring the input entirely) — this gives exactly `-log(1/k)` cross-entropy loss.
+This typically means either (a) gradients have vanished to ~0 (check per-layer gradient
+norms, especially early layers, per the derivation above), or (b) all logits are
+collapsing to the same value due to a saturated/dead final layer, or (c) the learning
+rate is effectively 0 (check the actual value being used, not just what you intended to
+pass — a common bug is an lr scheduler zeroing it out early). Confirm by printing the
+softmax output distribution for several different inputs: if they're all nearly
+identical (not just similarly-shaped, but numerically close to `1/k` each), the
+uniform-collapse hypothesis is confirmed; if outputs vary across inputs but the loss is
+still stuck, the issue is elsewhere (e.g., label misalignment).
+
+### D4. What is the computational and memory cost, in Big-O terms, of the forward and backward pass for one layer with n_in inputs, n_out outputs, and batch size B — and why does backward cost roughly 2x forward?
+
+**Answer:** Forward: `Z = A@W + b` is a (B×n_in)@(n_in×n_out) matmul, costing
+`O(B·n_in·n_out)` multiply-adds, and `O(B·n_out)` memory for the output (plus the cached
+activations needed later for backward, `O(B·n_in)`). Backward requires THREE matmuls of
+comparable cost: `dW = A_prev.T @ dZ` is `(n_in×B)@(B×n_out)` = `O(B·n_in·n_out)`;
+`dA_prev = dZ @ W.T` is `(B×n_out)@(n_out×n_in)` = `O(B·n_in·n_out)`; and the
+elementwise activation-gradient multiply is `O(B·n_in)` (cheap, ignorable). So backward
+does roughly 2x the FLOPs of forward (two O(B·n_in·n_out) matmuls vs one), which is why
+the standard rule-of-thumb "backward costs ~2x forward" (and a full training step costs
+~3x a pure inference forward pass) is a real, derivable ratio, not a folk estimate.
+
+### D5. Explain precisely what breaks in the from-scratch implementation if you forget to cache `A_prev` (the input to a layer) during the forward pass, and try to compute `backward()` afterward.
+
+**Answer:** The weight gradient for layer i is `dW_i = A_{i-1}.T @ dZ_i` — it requires
+the ACTIVATION VALUES that were fed INTO that layer during the forward pass, not just
+the final output. If you don't cache `A_{i-1}` (e.g., you only keep the final prediction
+and discard intermediate activations to save memory), you cannot compute `dW_i` at all
+without re-running the forward pass. This is precisely the "memory vs. recompute"
+trade-off in real frameworks: PyTorch autograd caches activations by default (higher
+memory, one forward pass), while "gradient checkpointing" deliberately discards some
+activations and recomputes them during backward (lower memory, ~1.3-2x more forward
+compute) — a real production technique for training very deep/large models under
+memory constraints, directly explained by this exact mechanism.
 
 ---
 

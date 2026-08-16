@@ -294,6 +294,149 @@ result = X.T @ X
 
 ---
 
+## Deriving the Normal Equation From Scratch (Matrix Calculus)
+
+Lesson 01 derived `b1 = Sxy/Sxx` for a single feature using ordinary calculus. Now we derive the
+general multi-feature version, `b = (XᵀX)⁻¹Xᵀy`, using **matrix calculus** — and then verify by
+hand that it reproduces the exact same numbers Lesson 01 got.
+
+**The loss in matrix form.** With `X` shape `(n, d)` and target `y` shape `(n,)`, the squared-error
+loss is:
+```
+L(b) = ||y - Xb||² = (y - Xb)ᵀ(y - Xb)
+```
+
+**Expand it** (using `(AB)ᵀ = BᵀAᵀ` and the fact that a scalar equals its own transpose, so
+`yᵀXb = (yᵀXb)ᵀ = bᵀXᵀy`):
+```
+L(b) = yᵀy - yᵀXb - bᵀXᵀy + bᵀXᵀXb
+     = yᵀy - 2bᵀXᵀy + bᵀXᵀXb                      (since yᵀXb = bᵀXᵀy, combine the two middle terms)
+```
+
+**Two matrix-calculus identities we need** (derived component-wise, not asserted):
+
+*Identity 1:* `∇_b (cᵀb) = c`. Proof: `cᵀb = Σᵢ cᵢbᵢ`, so `∂/∂bₖ (Σᵢcᵢbᵢ) = cₖ`. Stack the partials
+into a vector and you get exactly `c`.
+
+*Identity 2:* for symmetric matrix `A`, `∇_b (bᵀAb) = 2Ab`. Proof: `bᵀAb = Σᵢ Σⱼ bᵢAᵢⱼbⱼ`, so
+```
+∂/∂bₖ (Σᵢ Σⱼ bᵢAᵢⱼbⱼ) = Σⱼ Aₖⱼbⱼ + Σᵢ bᵢAᵢₖ = (Ab)ₖ + (Aᵀb)ₖ = 2(Ab)ₖ    (since A = Aᵀ)
+```
+Stacking over all `k` gives `∇_b(bᵀAb) = 2Ab`.
+
+**Apply both identities to L(b).** Here `c = 2Xᵀy` and `A = XᵀX` (which is always symmetric, since
+`(XᵀX)ᵀ = XᵀXᵀᵀ = XᵀX`):
+```
+∇_b L(b) = -2Xᵀy + 2(XᵀX)b
+```
+
+**Set the gradient to zero** (necessary condition for a minimum of a convex quadratic — and `L` is
+convex because `XᵀX` is always positive semi-definite):
+```
+-2Xᵀy + 2(XᵀX)b = 0
+(XᵀX)b = Xᵀy
+b = (XᵀX)⁻¹Xᵀy                    ← exists only if XᵀX is invertible
+```
+
+This is the full derivation of the line of code you just ran. **The single-feature formula from
+Lesson 01 is the special case of this where `d=1`** — everything is consistent.
+
+### Hand-Verifying the Matrix Form Against Lesson 01's Numbers
+
+Take the exact same 4 houses (sqft only, with an intercept column) from Lesson 01:
+```
+X = [1, 1200]      y = [320]
+    [1, 1800]          [480]
+    [1,  900]          [210]
+    [1, 1500]          [400]
+```
+
+**Step 1 — compute XᵀX (a 2×2 matrix):**
+```
+c0·c0 = 1+1+1+1 = 4
+c0·c1 = 1200+1800+900+1500 = 5400
+c1·c1 = 1200²+1800²+900²+1500² = 1,440,000+3,240,000+810,000+2,250,000 = 7,740,000
+
+XᵀX = [4        5400   ]
+      [5400     7,740,000]
+```
+
+**Step 2 — compute Xᵀy:**
+```
+c0·y = 320+480+210+400 = 1410
+c1·y = 1200×320 + 1800×480 + 900×210 + 1500×400
+     = 384,000 + 864,000 + 189,000 + 600,000 = 2,037,000
+
+Xᵀy = [1410, 2,037,000]
+```
+
+**Step 3 — invert the 2×2 matrix by hand.** For `M = [[a,b],[b,d]]`, `M⁻¹ = (1/det)[[d,-b],[-b,a]]`
+where `det = ad - b²`:
+```
+det = 4 × 7,740,000 - 5400² = 30,960,000 - 29,160,000 = 1,800,000
+
+(XᵀX)⁻¹ = (1/1,800,000) × [ 7,740,000   -5,400  ]
+                          [ -5,400        4      ]
+```
+
+**Step 4 — multiply out `b = (XᵀX)⁻¹Xᵀy`:**
+```
+b0 = (7,740,000×1410 + (-5400)×2,037,000) / 1,800,000
+   = (10,913,400,000 - 10,999,800,000) / 1,800,000
+   = -86,400,000 / 1,800,000
+   = -48.0                                              ✓ matches Lesson 01 exactly
+
+b1 = (-5400×1410 + 4×2,037,000) / 1,800,000
+   = (-7,614,000 + 8,148,000) / 1,800,000
+   = 534,000 / 1,800,000
+   = 0.29667                                             ✓ matches Lesson 01 exactly
+```
+
+The scalar derivation and the matrix derivation are the same operation — the matrix version just
+generalizes to any number of features without re-deriving anything.
+
+### The Edge Case That Wrecks This in Practice: Near-Singular (Not Exactly Singular) Matrices
+
+Lesson 01 showed that *exactly* collinear features make `det(XᵀX) = 0`, so inversion fails
+outright. The far more dangerous case in real pipelines is when features are *almost* collinear —
+inversion doesn't fail, it just becomes numerically catastrophic. Take two features:
+```
+x1 = [1, 2, 3]
+x2 = [1.001, 2.002, 3.004]     # nearly (but not exactly) 1.001 × x1
+```
+
+Compute the 2×2 matrix `M = XᵀX` (no intercept, to keep this hand-tractable):
+```
+x1·x1 = 1+4+9 = 14
+x1·x2 = 1×1.001 + 2×2.002 + 3×3.004 = 1.001+4.004+9.012 = 14.017
+x2·x2 = 1.001² + 2.002² + 3.004² = 1.002001+4.008004+9.024016 = 14.034021
+
+M = [14        14.017   ]
+    [14.017    14.034021]
+```
+
+```
+det(M) = 14×14.034021 - 14.017² = 196.476294 - 196.476289 = 0.000005
+```
+
+The determinant is **not zero, but it's five-millionths** — the matrix is invertible in the
+mathematical sense but is *ill-conditioned*. Using `trace = λ₁+λ₂ = 28.034021` and
+`det = λ₁λ₂ = 0.000005`, the eigenvalues are approximately `λ₁ ≈ 28.034` and
+`λ₂ ≈ det/λ₁ ≈ 0.000005/28.034 ≈ 1.78×10⁻⁷`. The **condition number**
+`κ = λ_max/λ_min ≈ 28.034 / 0.000000178 ≈ 1.6×10⁸`.
+
+**Why this number matters mechanically:** a matrix inversion amplifies relative input error by
+roughly a factor of `κ`. Float64 gives you about 15–16 significant decimal digits of precision;
+with `κ ≈ 1.6×10⁸` (about 8 orders of magnitude), you lose roughly 8 of those digits to
+amplification, leaving only 7–8 reliable digits in the result — right at the edge of usability.
+Switch to float32 (about 7 significant digits) and the *entire* result becomes numerical noise:
+re-running the identical computation with a slightly different summation order (which happens
+routinely across CPU/GPU backends) can flip the sign of a coefficient. This is exactly the
+mechanism behind "my model's coefficients are wildly different every time I retrain on the same
+data" bug reports.
+
+---
+
 ## Element-wise Operations vs Matrix Operations
 
 Don't confuse them:
@@ -389,6 +532,114 @@ a[mask]                         # select elements where True
 
 ---
 
+## Failure Modes & Production War Stories
+
+- **A "per-feature normalize" step silently normalized per-sample instead**, because a `(5,)`
+  mean vector broadcast against a `(3,5)` matrix in the wrong orientation without ever raising an
+  error — NumPy broadcasting rules matched shapes that weren't actually semantically compatible.
+  Model accuracy dropped from 89% to 54% after a refactor that transposed the feature matrix
+  upstream. Diagnosed by printing `X.mean(axis=0)` vs `X.mean(axis=1)` and comparing to the
+  expected per-column statistics — they were swapped. Fix: added an explicit shape assertion
+  (`assert X.shape[1] == len(feature_names)`) immediately after every data-loading step.
+
+- **Retraining the same model on the same data produced different coefficients on different
+  machines.** Root cause: two near-collinear features gave `XᵀX` a condition number of `1.6×10⁸`
+  (the exact scenario derived above); float32 on a GPU vs float64 on a CPU accumulated the matrix
+  product in a different order, and with 8+ digits of precision already lost to ill-conditioning,
+  the remaining digits were noise — coefficients differed by up to 30% between runs. Diagnosed by
+  computing `np.linalg.cond(X.T @ X)` and finding it above `1e8`, the conventional danger
+  threshold. Fix: switched from explicit `np.linalg.inv` to `np.linalg.lstsq` (which uses a more
+  numerically stable SVD-based solve) and added L2 regularization (`λ=1.0`), dropping the
+  effective condition number to under `1e4`.
+
+- **A vector-search feature computing full pairwise cosine similarity crashed with an
+  out-of-memory error at 1,000,000 embeddings of dimension 768.** The naive code did
+  `E @ E.T` to get an `n×n` similarity matrix: `1,000,000 × 1,000,000 × 8 bytes = 8×10¹² bytes = 8
+  terabytes` — far beyond any single machine's RAM. It had worked fine in testing at `n=1,000`
+  (`1000×1000×8 bytes = 8 MB`), so the bug wasn't caught until the first production-scale run.
+  Diagnosed immediately from the `MemoryError` traceback plus a back-of-envelope size calculation.
+  Fix: replaced full pairwise similarity with an approximate nearest-neighbor index (e.g. FAISS/
+  HNSW), which finds the top-k matches without ever materializing the full `n×n` matrix.
+
+- **A unit test passed with `X @ w` silently doing the wrong computation** because the test used a
+  10×10 toy matrix where `n == d`, so `X @ w` and `w @ X` both happened to produce a shape that
+  "looked right" even though the actual numbers were computing something different (rows dotted
+  with the wrong axis). It shipped, and on real data (`n=50,000`, `d=12`) it crashed immediately
+  with a shape-mismatch error — which was lucky; a silent wrong-answer bug on shape-compatible real
+  data would have been far worse. Fix: banned same-sized toy dimensions in unit tests going
+  forward; test fixtures must use `n ≠ d` specifically so shape bugs cannot hide.
+
+- **A batch-prediction pipeline that worked at 1,000 rows took 40 minutes at 50 million rows**,
+  because someone had replaced `X @ w` with a Python list comprehension "for readability" during a
+  refactor. NumPy's `@` dispatches to BLAS, which is roughly 100–1000× faster than a Python loop
+  (measured directly in Task 4 of this lesson) — at 50 million rows that gap turns a sub-second
+  operation into a 40-minute one. Diagnosed via a profiler showing 99.8% of wall-clock time inside
+  the list comprehension. Fix: reverted to vectorized `X @ w`; runtime dropped to 0.3 seconds.
+
+---
+
+## Interview-Level Drills
+
+### D1. Derive the normal equation `b = (XᵀX)⁻¹Xᵀy` from the squared-error loss using matrix calculus. State every identity you use.
+
+**Answer:** Start from `L(b) = (y-Xb)ᵀ(y-Xb) = yᵀy - 2bᵀXᵀy + bᵀXᵀXb` (using `yᵀXb = bᵀXᵀy` since
+both are scalars). Two identities: `∇_b(cᵀb) = c` (proved by differentiating `Σcᵢbᵢ` term by term)
+and `∇_b(bᵀAb) = 2Ab` for symmetric `A` (proved by differentiating `ΣᵢΣⱼbᵢAᵢⱼbⱼ` term by term,
+using symmetry to combine the two resulting sums). Applying these with `c=2Xᵀy`, `A=XᵀX` gives
+`∇_bL = -2Xᵀy + 2XᵀXb`. Setting this to zero (valid since `XᵀX` is positive semi-definite, so `L`
+is convex) yields `XᵀXb = Xᵀy`, hence `b=(XᵀX)⁻¹Xᵀy`.
+
+### D2. Two features have correlation 0.9999 with each other. Why does matrix inversion become unreliable even though `XᵀX` is technically invertible?
+
+**Answer:** Near-perfect correlation makes `XᵀX` ill-conditioned: one eigenvalue stays large while
+the other shrinks toward zero (in the worked example, `λ₁≈28.03` vs `λ₂≈1.8×10⁻⁷`, giving condition
+number `κ≈1.6×10⁸`). Matrix inversion amplifies relative input/rounding error by roughly a factor
+of `κ`. With ~15-16 significant digits of float64 precision and `κ~10⁸`, you lose ~8 digits to
+amplification, leaving the result dominated by floating-point noise rather than signal — even
+though, in exact arithmetic, the inverse exists and is well-defined.
+
+### D3. `np.linalg.inv(X.T @ X)` raises `LinAlgError: Singular matrix` in a regression pipeline. What's the first thing you check, in order?
+
+**Answer:** First, compute `np.linalg.cond(X.T @ X)` and check the rank via `np.linalg.matrix_rank`
+— if rank `<` number of columns, some feature is an exact linear combination of others (check for
+duplicated or derived columns, like a "total" column that equals the sum of its parts, exactly the
+`rooms = bedrooms + 2` case from Lesson 01). Second, check for a constant column with zero variance
+(also causes exact singularity when combined with the intercept term). Third, if rank is full but
+`cond` is merely very large (not infinite), it's the near-singular case above — switch to
+`np.linalg.lstsq` or add ridge regularization rather than trying to fix the data.
+
+### D4. You need pairwise similarity between 5 million embeddings, each 768-dimensional. Why does `E @ E.T` fail, and what's the standard fix?
+
+**Answer:** `E @ E.T` produces an `n×n` matrix; at `n=5,000,000` that's `5×10⁶ × 5×10⁶ × 8 bytes =
+2×10¹⁴ bytes = 200 terabytes` — impossible to materialize on any single machine. The mechanism is
+purely `O(n²)` memory, independent of embedding dimension. The standard fix is to never build the
+full matrix: use an approximate nearest-neighbor index (FAISS, HNSW, ScaNN) that finds the top-k
+most similar items per query in roughly `O(n log n)` time and memory, or process similarity in
+small batches/chunks when the full top-k isn't needed, e.g. cosine similarity within tiles of
+10,000 × 10,000 (only `800 MB` per tile) streamed one at a time.
+
+### D5. Prove that cosine similarity reduces to a plain dot product once vectors are L2-normalized.
+
+**Answer:** Cosine similarity is defined as `cos(θ) = (a·b)/(|a||b|)`. If `â = a/|a|` and
+`b̂ = b/|b|` (unit vectors, so `|â|=|b̂|=1`), then `â·b̂ = (a/|a|)·(b/|b|) = (a·b)/(|a||b|)`, which is
+exactly the cosine similarity formula. So `cosine_similarity(a,b) = â·b̂` when both are normalized —
+this is why vector databases normalize embeddings once at index-build time and then use plain,
+cheaper dot products (or even integer/quantized dot products) at query time instead of recomputing
+norms on every comparison.
+
+### D6. At roughly what scale does the `O(d³)` cost of `(XᵀX)⁻¹` in closed-form linear regression start to dominate, and what do you switch to?
+
+**Answer:** Computing `XᵀX` costs `O(nd²)` and inverting it costs `O(d³)`. For `n` in the
+thousands to low millions and `d` under a few hundred, this is fast (milliseconds to low seconds).
+The `d³` term starts to dominate once `d` reaches the low thousands — e.g. `d=2000` means
+`d³=8×10⁹` floating-point operations for the inversion alone, which is seconds-to-minutes even on
+optimized BLAS, and `d=10,000` (`d³=10¹²`) becomes impractical to invert directly. At that point
+you switch to iterative solvers that never form the inverse explicitly — gradient descent / SGD
+(Lesson 03), conjugate gradient, or QR-based least squares — all of which scale roughly linearly
+in `d` per iteration instead of cubically.
+
+---
+
 ## Summary
 
 - Scalar → Vector → Matrix → Tensor: increasing dimensions
@@ -398,6 +649,8 @@ a[mask]                         # select elements where True
 - A neural network forward pass is just alternating matrix multiplies and non-linearities — no hidden magic
 - Shape tracking is the most important debugging skill
 - Broadcasting removes the need for explicit loops
+- The normal equation `b=(XᵀX)⁻¹Xᵀy` follows directly from setting the matrix-calculus gradient of squared error to zero
+- Condition number `κ = λ_max/λ_min` predicts how much rounding error matrix inversion amplifies — `κ > 10⁸` in float64 is a red flag
 
 ---
 
@@ -486,7 +739,7 @@ X_with_bias = np.column_stack([np.ones(n), X])  # shape (1000, 3)
 
 # THE NORMAL EQUATION — closed-form solution to linear regression
 # w* = (X^T X)^{-1} X^T y
-# This gives you the exact best-fit weights
+# This gives you the exact best-fit weights (derived from first principles below)
 
 w = np.linalg.inv(X_with_bias.T @ X_with_bias) @ X_with_bias.T @ y
 print(f"Learned: bias={w[0]:.4f}, w1={w[1]:.4f}, w2={w[2]:.4f}")

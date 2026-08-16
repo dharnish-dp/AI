@@ -113,6 +113,134 @@ You couldn't have guessed that. The data told it.
 
 ---
 
+## Deriving Those Numbers by Hand (So "Learning" Stops Feeling Like Magic)
+
+The house-price example above quietly claims the model "found" `45,213 × bedrooms + 187.4 × sqft`.
+Where do numbers like that actually come from? Not magic — calculus applied to a sum of squared
+errors. Let's derive the single-feature case (sqft only, to keep the arithmetic hand-computable)
+completely from first principles, then run it on real numbers.
+
+**Setup.** We want a line `ŷ = b0 + b1·x` that minimizes the total squared error over n examples:
+
+```
+L(b0, b1) = Σᵢ (yᵢ - b0 - b1·xᵢ)²
+```
+
+This is the same loss you'll meet formally in Lesson 04 (it's derived from a Gaussian noise
+assumption) and the same optimization you'll meet formally in Lesson 03 (setting a derivative to
+zero). Here we just grind through it.
+
+**Step 1 — derivative with respect to b0:**
+```
+∂L/∂b0 = Σᵢ 2(yᵢ - b0 - b1·xᵢ)(-1) = 0
+       ⟺ Σᵢ yᵢ = n·b0 + b1·Σᵢ xᵢ
+       ⟺ b0 = ȳ - b1·x̄                                   (dividing by n)
+```
+
+**Step 2 — derivative with respect to b1:**
+```
+∂L/∂b1 = Σᵢ 2(yᵢ - b0 - b1·xᵢ)(-xᵢ) = 0
+       ⟺ Σᵢ xᵢyᵢ = b0·Σᵢ xᵢ + b1·Σᵢ xᵢ²
+```
+
+**Step 3 — substitute b0 from Step 1 into Step 2** and simplify (algebra omitted only where it's
+pure rearrangement — every line below is a direct consequence of the one above it):
+```
+Σxᵢyᵢ = (ȳ - b1x̄)·Σxᵢ + b1·Σxᵢ²
+Σxᵢyᵢ = ȳ·Σxᵢ - b1x̄·Σxᵢ + b1·Σxᵢ²
+Σxᵢyᵢ - ȳ·Σxᵢ = b1·(Σxᵢ² - x̄·Σxᵢ)
+b1 = [Σxᵢyᵢ - ȳ·Σxᵢ] / [Σxᵢ² - x̄·Σxᵢ]
+   = Σᵢ(xᵢ - x̄)(yᵢ - ȳ) / Σᵢ(xᵢ - x̄)²        (this identity is a standard algebraic rewrite)
+   = Sxy / Sxx
+```
+
+That's it — the "learning" is: `b1 = Sxy/Sxx`, `b0 = ȳ - b1·x̄`. No gradient descent, no
+iteration needed for one feature; calculus gives the exact answer directly.
+
+**Worked numbers.** Take 4 of the houses from the earlier list, using sqft alone as the feature
+(price in $1000s):
+
+```
+x (sqft):   1200   1800   900   1500
+y ($1000s):  320    480   210    400
+```
+
+Means: x̄ = (1200+1800+900+1500)/4 = 5400/4 = **1350**
+       ȳ = (320+480+210+400)/4 = 1410/4 = **352.5**
+
+Deviations (xᵢ - x̄, yᵢ - ȳ):
+```
+i=1: (1200-1350, 320-352.5)   = (-150, -32.5)
+i=2: (1800-1350, 480-352.5)   = ( 450, 127.5)
+i=3: ( 900-1350, 210-352.5)   = (-450,-142.5)
+i=4: (1500-1350, 400-352.5)   = ( 150,  47.5)
+```
+
+Sxy = Σ(xᵢ-x̄)(yᵢ-ȳ) = (-150)(-32.5) + (450)(127.5) + (-450)(-142.5) + (150)(47.5)
+    = 4875 + 57375 + 64125 + 7125 = **133,500**
+
+Sxx = Σ(xᵢ-x̄)² = 150² + 450² + 450² + 150² = 22500 + 202500 + 202500 + 22500 = **450,000**
+
+```
+b1 = 133500 / 450000 = 0.29667   →  $296.67 of price per sqft
+b0 = 352.5 - 0.29667 × 1350 = 352.5 - 400.5 = -48.0
+```
+
+So the hand-derived model is `price($1000s) = -48.0 + 0.2967 × sqft`. Sanity-check against the
+training points: for x=1200, ŷ = -48 + 0.2967×1200 = 308.0 (actual 320 — off by $12k, expected,
+since we threw away the bedrooms feature to keep this hand-computable). This is exactly what
+`LinearRegression().fit()` does internally, just automated and generalized to many features via
+the matrix form `b = (XᵀX)⁻¹Xᵀy` (derived in full in Lesson 02).
+
+### The Edge Case That Breaks the Naive Version: Perfectly Correlated Features
+
+The formula `b = (XᵀX)⁻¹Xᵀy` has a silent failure mode: if two features are exact linear
+combinations of each other, `XᵀX` becomes **singular** (determinant = 0) and has no inverse.
+This is not a rare corner case — it happens constantly in production when a "total rooms" column
+is added alongside "bedrooms" and every house in the dataset happens to have exactly 2 non-bedroom
+rooms, so `rooms = bedrooms + 2` for every single row.
+
+Take 3 houses with an intercept column, `bedrooms`, and `rooms = bedrooms + 2`:
+
+```
+X = [1  2  4]      (bedrooms=2, rooms=4)
+    [1  3  5]      (bedrooms=3, rooms=5)
+    [1  4  6]      (bedrooms=4, rooms=6)
+```
+
+Compute `XᵀX` by taking dot products of columns c0=[1,1,1], c1=[2,3,4], c2=[4,5,6]:
+
+```
+c0·c0 = 3        c0·c1 = 9        c0·c2 = 15
+c1·c1 = 29        c1·c2 = 47
+c2·c2 = 77
+
+XᵀX = [ 3    9   15]
+      [ 9   29   47]
+      [15   47   77]
+```
+
+Determinant via cofactor expansion along the first row:
+```
+det = 3·(29×77 − 47×47) − 9·(9×77 − 47×15) + 15·(9×47 − 29×15)
+    = 3·(2233 − 2209) − 9·(693 − 705) + 15·(423 − 435)
+    = 3·(24) − 9·(−12) + 15·(−12)
+    = 72 + 108 − 180
+    = 0
+```
+
+**Determinant is exactly zero.** `(XᵀX)⁻¹` does not exist. There are infinitely many `(b0,b1,b2)`
+combinations that fit the data equally well — the system is underdetermined. In practice,
+`numpy.linalg.inv` either raises `LinAlgError: Singular matrix` outright, or — worse — floating
+point rounding makes the matrix *nearly* singular instead of exactly singular, so it silently
+returns coefficients with enormous, meaningless magnitudes (e.g. `b1 = 48331.2`, `b2 = -48329.7`)
+that happen to cancel out on the training data but explode on any new input. A naive engineer who
+doesn't check the condition number ships this and gets predictions that are wildly unstable in
+production. The fix (ridge regression, covered in Lesson 02) adds a small `λI` to `XᵀX` before
+inverting, which guarantees invertibility.
+
+---
+
 ## The Three Types of ML
 
 ### 1. Supervised Learning
@@ -311,6 +439,106 @@ This workflow applies whether you're building a spam filter or a self-driving ca
 
 ---
 
+## Failure Modes & Production War Stories
+
+- **Label leakage inflated offline AUC from 0.81 to 0.98 in one commit.** A churn model's AUC
+  jumped after adding a `cancellation_request_id` field. Root cause: that field was only populated
+  *after* a customer cancelled — it was a disguised copy of the label. Diagnosed by checking
+  feature importances: one feature carried 92% of total gain, an immediate red flag. Fix: audit
+  every new feature for "would this value exist at prediction time?" before it's allowed in the
+  training pipeline, and re-ran validation dropping the feature — AUC fell back to a believable 0.74.
+
+- **99.1% accuracy fraud model was worse than doing nothing.** A team shipped a fraud classifier
+  reporting 99.1% accuracy and celebrated. The actual fraud rate in the data was 0.4%, meaning
+  "always predict legitimate" scores 99.6% — the shipped model was *below* the trivial baseline.
+  Diagnosed six weeks later during a P&L review that traced $2.3M in undetected fraud in one
+  quarter back to this model. Fix: made "beat the majority-class/mean baseline" a mandatory,
+  automated gate in the model-review checklist before any model can be promoted to production.
+
+- **Training/serving skew from a timezone mismatch cost 21 points of accuracy.** A "days since
+  signup" feature was computed in UTC during batch training but in local server time (UTC-8) at
+  serving time. Every request near midnight got assigned the wrong bucket. Accuracy fell from 92%
+  to 71% within a week of deployment. Diagnosed via a feature-drift dashboard: population
+  stability index (PSI) on that single feature spiked from 0.02 (stable) to 0.35 (major shift).
+  Fix: moved the feature computation into a shared feature-store function used by both training
+  and serving pipelines, eliminating the possibility of divergence.
+
+- **Unbounded decision tree memorized 8,742 leaf nodes on 50,000 rows.** Train accuracy hit
+  100%, test accuracy sat at 61% — a 39-point generalization gap. Diagnosed by plotting train vs.
+  test accuracy across `max_depth = 1, 2, 3, ..., None` and watching them diverge sharply past
+  depth 6. Fix: capped `max_depth=6` and added 5-fold cross-validation; test accuracy rose to 84%
+  and the train/test gap shrank to a healthy 5 points.
+
+- **A model trained on 2019 data lost 60% of its click-through rate overnight in March 2020.**
+  CTR dropped from 4.8% to 1.9% as pandemic-driven buying patterns shifted (masks and staple goods
+  spiking, discretionary categories collapsing) while the model kept recommending pre-pandemic
+  favorites. Root cause: no retraining cadence — the model was trained once and never refreshed.
+  Diagnosed via a weekly CTR monitoring dashboard that flatlined below a 2% alert threshold for
+  three consecutive weeks. Fix: implemented weekly automatic retraining plus a drift alarm that
+  fires when KL divergence between the current and training feature distributions exceeds 0.1.
+
+---
+
+## Interview-Level Drills
+
+### D1. Derive the ordinary least squares slope and intercept for single-feature linear regression from squared-error loss. Don't just state the formula — show every step.
+
+**Answer:** Start from `L(b0,b1) = Σ(yᵢ - b0 - b1xᵢ)²`. Set `∂L/∂b0 = -2Σ(yᵢ-b0-b1xᵢ) = 0` to get
+`b0 = ȳ - b1x̄`. Set `∂L/∂b1 = -2Σxᵢ(yᵢ-b0-b1xᵢ) = 0` to get `Σxᵢyᵢ = b0Σxᵢ + b1Σxᵢ²`. Substitute
+the first result into the second and simplify: `b1 = Σ(xᵢ-x̄)(yᵢ-ȳ) / Σ(xᵢ-x̄)² = Sxy/Sxx`. This is
+exactly the derivation worked with real numbers earlier in this lesson, giving `b1 = 0.2967`,
+`b0 = -48.0` on the 4-house sqft example.
+
+### D2. Why can a model with 99% accuracy be worthless? Give a concrete numeric scenario.
+
+**Answer:** Accuracy is misleading whenever classes are imbalanced. If fraud occurs in 0.4% of
+transactions, predicting "not fraud" for every single transaction scores 99.6% accuracy while
+catching zero fraud. A model reporting 99.1% accuracy on that data is *worse* than a constant
+predictor. The fix is to always compute the majority-class (or mean, for regression) baseline
+first, and to evaluate with precision/recall/AUC/F1 instead of raw accuracy on imbalanced data.
+
+### D3. A teammate adds one feature and offline AUC jumps from 0.81 to 0.98. What's the first thing you check, and why?
+
+**Answer:** Label leakage. A single feature almost never legitimately buys 17 points of AUC. The
+first check is: "would this feature's value be known at the moment of prediction, in production?"
+Second check: feature importance — if one feature accounts for the vast majority of the model's
+gain (e.g. >80%), that's a leakage red flag, not a modeling win. Only after ruling out leakage
+would you attribute the jump to genuine signal.
+
+### D4. `XᵀX` for your feature matrix has determinant 0. What breaks in closed-form linear regression, mechanically, and what are two concrete fixes?
+
+**Answer:** `(XᵀX)⁻¹` does not exist, so the normal-equation solution `b=(XᵀX)⁻¹Xᵀy` is undefined —
+there are infinitely many coefficient vectors that fit the training data equally well (the system
+is underdetermined), as shown by the bedrooms/rooms example where `det(XᵀX) = 0` exactly. In
+floating point, a near-singular (not exactly singular) matrix doesn't error — it silently returns
+huge, unstable coefficients that cancel out on training data but blow up on new inputs. Fix 1:
+detect and remove/merge collinear features (check condition number or pairwise correlation before
+training). Fix 2: ridge regression — add `λI` to `XᵀX` before inverting, which is provably always
+invertible for `λ>0` (covered in Lesson 02).
+
+### D5. Your workflow (fit once, evaluate once, ship) worked at 10,000 rows. What specifically breaks when the same workflow is applied at 500 million rows and daily retraining?
+
+**Answer:** Several things break simultaneously, each for a specific mechanical reason: (1) closed-
+form solutions like `(XᵀX)⁻¹Xᵀy` cost `O(nd² + d³)` — the `d³` term becomes the bottleneck when
+feature counts grow, and `n` in the hundreds of millions makes even a single pass expensive, so
+you switch to mini-batch SGD (Lesson 03); (2) "fit once" assumes the data distribution is static —
+at scale and over time, concept drift (as in the 2020 CTR collapse above) means a stale model
+degrades measurably within weeks, so retraining cadence and drift monitoring become mandatory, not
+optional; (3) training/serving skew (as in the timezone example above) becomes far more likely
+once features are computed by separate teams/pipelines at scale, requiring a shared feature store.
+
+### D6. A colleague says "95% train accuracy and 94% test accuracy — we're clearly not overfitting, let's ship." What is missing from this reasoning?
+
+**Answer:** A small train/test gap only rules out one failure mode (overfitting to training
+noise). It says nothing about: (1) whether accuracy is the right metric — on an imbalanced dataset
+(e.g. 90% majority class) 94% could still be below the trivial baseline; (2) subgroup performance —
+an aggregate 94% could hide 99% accuracy on the majority subgroup and 55% on a minority subgroup;
+(3) calibration — whether predicted probabilities are trustworthy, not just the argmax label; (4)
+whether the model beats the naive baseline at all. "Small gap" answers a narrow question; shipping
+requires answering the broader one.
+
+---
+
 ## Summary
 
 - ML = letting data find the rules, instead of you writing rules manually
@@ -318,6 +546,9 @@ This workflow applies whether you're building a spam filter or a self-driving ca
 - Core concepts: Model (the function), Training (adjusting parameters), Inference (using the result)
 - ML workflow: Problem → Data → EDA → Features → Model → Train → Evaluate → Deploy → Monitor
 - Don't use ML when a simple rule or formula works
+- Linear regression's coefficients come from minimizing squared error (`b1 = Sxy/Sxx`); when
+  features are perfectly correlated, `XᵀX` is singular and the closed-form solution breaks
+- Always compare against a majority-class/mean baseline before trusting any accuracy number
 
 ---
 

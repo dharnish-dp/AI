@@ -216,6 +216,89 @@ categorical outputs and apply maximum likelihood.
 **This is why:** MSE for regression, cross-entropy for classification.
 They're not guesses — they're derived from probability theory.
 
+### Extending to K Classes: The Full Multinomial Derivation
+
+The binary case above generalizes directly to any number of classes — this is the
+derivation that justifies `nn.CrossEntropyLoss()` for a K-way classifier, not just a
+spam/not-spam one. Assume each label `y` is drawn from a **categorical distribution**
+with class probabilities `p₁,...,p_K` (what softmax outputs), and each training
+example's true label is one-hot encoded as `y = [y₁,...,y_K]`. The probability mass
+function of the categorical distribution written compactly is:
+```
+P(y | x, θ) = p₁^y₁ × p₂^y₂ × ... × p_K^y_K = Πₖ pₖ^yₖ
+```
+(only one `yₖ=1` at a time for a one-hot label, so this product picks out exactly
+`p_correct_class`, but writing it as a product over all K lets the derivation handle
+soft/smoothed labels too.)
+
+**Take the log** (turns the product into a sum, which is why MLE always uses
+log-likelihood — differentiating a sum is far easier than differentiating a product):
+```
+log P(y | x, θ) = Σₖ yₖ log(pₖ)
+```
+
+**Negate to get something to minimize** (since MLE maximizes log-likelihood,
+minimizing loss = maximizing log-likelihood = minimizing negative log-likelihood):
+```
+-log P(y | x, θ) = -Σₖ yₖ log(pₖ) = categorical cross-entropy
+```
+
+For a full dataset of `n` independent examples, likelihoods multiply (independence),
+so log-likelihoods sum:
+```
+Total NLL = -Σᵢ Σₖ yᵢₖ log(pᵢₖ)  →  average over n examples = the training loss
+```
+
+This is exactly `nn.CrossEntropyLoss()`'s definition, and it's why the softmax +
+cross-entropy gradient derived in Lesson 03 (`∂L/∂z = p - y`) is the gradient of
+*this specific* multinomial log-likelihood — the "nice" gradient isn't a
+coincidence of algebra, it's a consequence of pairing the exponential-family
+categorical distribution with its natural parameterization (logits).
+
+### The Edge Case That Breaks Naive MLE: Perfectly Separable Data
+
+MLE assumes a finite maximizer exists. It doesn't always. Take 4 training points
+for binary logistic regression with **no bias term**, model `p = σ(w·x)`:
+```
+x = -2, y=0    x = -1, y=0    x = 1, y=1    x = 2, y=1
+```
+These are perfectly separable at `x=0` — any `w>0` classifies every point correctly
+with 100% accuracy. Compute the average cross-entropy loss at increasing `w`:
+
+**At w=1:**
+```
+p(x=-2) = σ(-2) = 1/(1+e²) = 1/(1+7.389) = 0.1192  → loss = -log(1-0.1192) = 0.1269
+p(x=-1) = σ(-1) = 1/(1+e¹) = 1/(1+2.718) = 0.2689  → loss = -log(1-0.2689) = 0.3133
+p(x=1)  = σ(1)  = 0.7311                            → loss = -log(0.7311)  = 0.3133
+p(x=2)  = σ(2)  = 0.8808                            → loss = -log(0.8808)  = 0.1269
+Average loss = (0.1269+0.3133+0.3133+0.1269)/4 = 0.2201
+```
+
+**At w=5:**
+```
+p(x=-2) = σ(-10) = 4.54×10⁻⁵  → loss ≈ 4.54×10⁻⁵
+p(x=-1) = σ(-5)  = 0.006693   → loss ≈ 0.006715
+p(x=1)  = σ(5)   = 0.993307   → loss ≈ 0.006715
+p(x=2)  = σ(10)  = 0.999954   → loss ≈ 4.6×10⁻⁵
+Average loss ≈ 0.00338
+```
+
+**At w=20:** every `|wx| ≥ 20`, so every probability is within `2×10⁻⁹` of its
+correct target, and average loss ≈ `1×10⁻⁹`.
+
+**The loss keeps shrinking — without bound — as `w→∞`.** There is no finite `w*`
+that maximizes the likelihood; the supremum is approached but never attained. In
+practice, unregularized gradient descent on separable data (or even just linearly
+separable *in some feature subspace*, which happens often with enough features
+relative to samples) drives weight magnitudes larger every single epoch, only
+stopped by float overflow, an implicit early stop, or an explicit iteration cap —
+never by convergence. The symptom in production: predicted probabilities pile up at
+*exactly* `0.0` or `1.0` (float64 underflow of `e^-x` for `x` in the hundreds), and
+the model becomes catastrophically overconfident and miscalibrated even while
+"training loss" looks great. The standard fix is L2 regularization: adding `λ||w||²`
+to the loss means growing `w` now has a real cost, which guarantees the regularized
+objective has a finite maximizer even when the raw likelihood does not.
+
 ---
 
 ## Cross-Entropy — The Classification Loss
@@ -358,6 +441,40 @@ Correlation = -1 → perfect negative linear relationship
 
 High correlation between features = multicollinearity = can cause problems in linear models.
 
+### The Edge Case: One Outlier Can Flip the Sign of a Correlation
+
+Pearson correlation is a mean-based statistic, and means are notoriously sensitive
+to outliers — a single extreme point can dominate the whole computation. Take:
+```
+x = [1, 2, 3, 4, 20]
+y = [1, 2, 3, 4, -100]
+```
+The first four pairs are a perfect positive relationship (`y=x`). Compute the
+correlation by hand anyway:
+```
+x̄ = (1+2+3+4+20)/5 = 6         ȳ = (1+2+3+4-100)/5 = -18
+
+deviations x: -5, -4, -3, -2, 14
+deviations y: 19, 20, 21, 22, -82
+
+Sxy = (-5)(19)+(-4)(20)+(-3)(21)+(-2)(22)+(14)(-82)
+    = -95-80-63-44-1148 = -1430
+
+Sxx = 25+16+9+4+196 = 250
+Syy = 361+400+441+484+6724 = 8410
+
+corr = Sxy / √(Sxx·Syy) = -1430 / √(250×8410) = -1430/1450.0 ≈ -0.986
+```
+
+**Correlation of -0.986** — despite 4 out of 5 points showing a perfect *positive*
+relationship. A single point, because it's far from both means, contributes a
+deviation product (`14 × -82 = -1148`) that's larger in magnitude than all four
+other contributions combined (`-95-80-63-44 = -282`), and it has the opposite sign.
+This is exactly why outlier handling (capping, winsorizing, or using a rank-based
+statistic like Spearman correlation, which uses ranks instead of raw values and is
+far less sensitive to a single extreme point) is a mandatory step before trusting
+any correlation-based feature selection decision.
+
 ### Standard Normal and Z-scores
 
 ```python
@@ -407,6 +524,140 @@ of the expected loss over the true data distribution.
 
 ---
 
+## Failure Modes & Production War Stories
+
+- **A spam filter reporting 99.6% accuracy caught only 12% of actual spam.** The
+  dataset was 99.5% legitimate email (spam rate 0.5%), so "always predict
+  legitimate" already scores 99.5% — the shipped model's extra 0.1% of accuracy
+  hid a recall of just 12% (it caught roughly 1 in 8 spam emails). Diagnosed only
+  when a manual audit of "legitimate"-labeled email found dozens of obvious spam
+  messages; the confusion matrix (not accuracy) showed 88 false negatives out of
+  100 actual spam emails. Fix: switched the primary metric to recall at a fixed
+  precision threshold, and retrained with class weighting (`weight=1/0.005=200`
+  for the spam class) to stop the loss from being dominated by the majority class.
+
+- **A fraud-detection logistic regression's weights grew to magnitude `>10⁶` after
+  500 epochs with no regularization, and every prediction was exactly `0.0` or
+  `1.0`.** Root cause: a subset of features happened to make training data linearly
+  separable (common once feature count approaches sample count), so — exactly as
+  derived above — the unregularized MLE objective had no finite maximizer and kept
+  improving forever. Diagnosed by plotting `||w||` over training epochs and seeing
+  monotonic, unbounded growth rather than a plateau. The real-world cost: a single
+  new transaction that fell just past the model's training-time decision boundary
+  got assigned probability `1.0` with total false confidence, instead of a
+  reasonable `0.85`. Fix: added L2 regularization (`λ=0.1`), which capped `||w||`
+  around 40 and restored realistic (calibrated) probability outputs.
+
+- **A knowledge-distillation pipeline crashed with `loss=inf`** computing
+  `KL(P_teacher || Q_student)`. The teacher model, at low softmax temperature, had
+  underflowed a rare class's probability to exactly `0.0` in float32, while the
+  hard label smoothing on the student side assigned that same class `1e-4` of
+  probability mass. `KL(P||Q) = ΣP·log(P/Q)` is fine when `P=0` at that index
+  (the `0·log(0)` term is defined as `0` by convention), but the pipeline had `P`
+  and `Q` swapped relative to the standard distillation formula, computing
+  `Q·log(Q/P)` with `P=0` in the denominator, producing `log(∞)=inf`. Diagnosed by
+  checking which distribution had the zero and cross-referencing against the
+  intended KL direction in the paper being reproduced. Fix: corrected the
+  direction of the KL divergence and added a `1e-8` floor to both distributions.
+
+- **A team dropped a feature because its Pearson correlation with the target was
+  0.02**, concluding it was irrelevant. The true relationship was U-shaped
+  (quadratic, like `y ∝ (x-5)²`) — strongly predictive but with zero *linear*
+  correlation, since Pearson correlation only detects linear relationships.
+  Diagnosed weeks later when a colleague computed mutual information instead and
+  found `0.31` bits, clearly non-zero dependence. Re-adding the feature (or adding
+  its square as a derived feature) improved model AUC by 0.05. Fix: added mutual
+  information / rank correlation as a standard second check alongside Pearson
+  correlation in the feature-selection checklist, specifically to catch non-linear
+  dependencies.
+
+- **A financial risk model assuming Gaussian returns predicted a "6-sigma" daily
+  loss event should occur with probability roughly `10⁻⁹`** (essentially "never in
+  the lifetime of the universe" under a Gaussian tail). In the actual 10-year
+  return history, moves of that size or larger happened **15 times** — because real
+  financial returns have fat tails (excess kurtosis around 9-12 versus the
+  Gaussian's exactly 3), not because the model's math was wrong, but because its
+  *distributional assumption* was wrong. Diagnosed by comparing the empirical
+  kurtosis of historical returns against the Gaussian's theoretical value and
+  finding an order-of-magnitude mismatch. Fix: switched the tail-risk model to a
+  Student's-t or empirical-quantile approach instead of assuming Gaussian errors —
+  a direct, costly illustration of "MSE/Gaussian assumptions are not free; verify
+  them before betting money on them."
+
+---
+
+## Interview-Level Drills
+
+### D1. Derive that minimizing cross-entropy is equivalent to maximum likelihood estimation under a categorical distribution, for K classes (not just binary).
+
+**Answer:** A categorical label with one-hot encoding `y` and predicted
+probabilities `p₁,...,p_K` has likelihood `P(y|x,θ) = Πₖ pₖ^yₖ` (this picks out
+`p_correct_class` since only one `yₖ=1`). Taking the log turns the product into a
+sum: `log P = Σₖ yₖ log(pₖ)`. MLE maximizes this; equivalently, minimize its
+negative: `-Σₖ yₖ log(pₖ)`, which is exactly categorical cross-entropy. Summing
+over `n` independent training examples (log-likelihoods add under independence)
+gives the standard training loss `-Σᵢ Σₖ yᵢₖ log(pᵢₖ)`. The binary case in this
+lesson (`-(y log p + (1-y) log(1-p))`) is the `K=2` special case of this same formula.
+
+### D2. Why does maximum likelihood estimation fail to converge for logistic regression on perfectly separable data, and what fixes it?
+
+**Answer:** With no regularization, cross-entropy loss on separable data can be
+driven arbitrarily close to zero by scaling the weight vector's magnitude to
+infinity in the correct direction — as shown numerically above, average loss went
+from `0.22` (w=1) to `0.0034` (w=5) to `~10⁻⁹` (w=20), with no floor. The likelihood
+function has a supremum but no attained maximum, so gradient ascent/descent never
+converges — it just keeps taking steps in the same direction, growing `||w||`
+without bound (halted only by float overflow or an iteration cap in practice). The
+fix is L2 (or L1) regularization: adding `λ||w||²` to the loss makes growing `w`
+costly, guaranteeing a finite, well-defined optimum regardless of separability.
+
+### D3. A feature has Pearson correlation 0.02 with the target. Is it safe to drop? What would you check first?
+
+**Answer:** Not necessarily. Pearson correlation measures only *linear*
+association; a feature with a strong non-linear (e.g. quadratic, periodic, or
+threshold) relationship to the target can have correlation near zero while still
+being highly predictive, as in the U-shaped example above. Before dropping it,
+compute a non-linear dependence measure — mutual information, Spearman rank
+correlation, or simply the feature's importance/gain in a tree-based model, which
+can detect non-linear splits that Pearson correlation cannot see.
+
+### D4. Derive Bayes' theorem from the definition of conditional probability, and use it to explain why a 99%-sensitive test on a 1-in-1000-prevalence disease gives only ~9% posterior probability given a positive result.
+
+**Answer:** By definition, `P(A|B) = P(A∩B)/P(B)` and `P(B|A) = P(A∩B)/P(A)`. Both
+equal `P(A∩B)`, so `P(A|B)·P(B) = P(B|A)·P(A)`, giving `P(A|B) = P(B|A)P(A)/P(B)`.
+For the disease example: `P(positive) = 0.99×0.001 + 0.01×0.999 = 0.01098`, so
+`P(disease|positive) = (0.99×0.001)/0.01098 ≈ 0.0902`. The mechanism: because the
+disease is rare (prior 0.001), the *absolute number* of false positives among the
+999 healthy people (`0.01×999 ≈ 9.99` expected) swamps the *absolute number* of true
+positives among the single expected sick person (`0.99×1 ≈ 0.99`), even though the
+test's per-person error rates are both small.
+
+### D5. What breaks in a cross-entropy pipeline if predicted probabilities are allowed to equal exactly 0.0 or 1.0, and mechanically where does that occur in floating point?
+
+**Answer:** `cross_entropy = -(y·log(p) + (1-y)·log(1-p))`; if `p` is exactly `0.0`
+and `y=1`, `log(0) = -inf`, producing an infinite loss (and `NaN` after the next
+gradient step). This isn't a hypothetical: `σ(x) = 1/(1+e^-x)` underflows to exactly
+`1.0` in float32 once `x` exceeds roughly `-ln(float32_eps) ≈ 88` (`e^-88` is below
+float32's representable precision near 1.0), and to exactly `0.0` once `x` is below
+roughly `-88`. This is precisely what happens on separable data as `||w||` grows
+unchecked (derived above) — logits routinely exceed `±88` after enough
+unregularized training steps. The standard fix is `np.clip(p, eps, 1-eps)` before
+taking logs, or better, using a fused numerically-stable `log_softmax`/
+`binary_cross_entropy_with_logits` that never materializes `p` as an intermediate
+value that could hit the exact boundary.
+
+### D6. A model scores 99.6% accuracy on data with a 0.5% positive rate. What's the very first number you compute, and why?
+
+**Answer:** The majority-class baseline: predicting the negative class for every
+single example scores `99.5%` accuracy on this data. The model's `99.6%` is only
+`0.1` percentage points above that trivial baseline — nowhere near enough to
+conclude the model has learned anything useful. The next number to compute is
+recall (or precision-recall AUC) on the positive class specifically, since a model
+can sit at `99.6%` accuracy while catching a tiny fraction of true positives, exactly
+as in the spam-filter war story above (12% recall behind a 99.6% accuracy headline).
+
+---
+
 ## Summary
 
 - Probability distributions describe uncertainty over outcomes
@@ -414,10 +665,12 @@ of the expected loss over the true data distribution.
 - Bayes' theorem: P(A|B) = P(B|A)×P(A)/P(B) — base rates matter enormously
 - Maximum likelihood: find parameters that make data most probable
 - MSE = MLE under Gaussian noise assumption
-- Cross-entropy = MLE under categorical distribution assumption
+- Cross-entropy = MLE under categorical distribution assumption, and the derivation generalizes cleanly from binary to K classes
 - Softmax turns raw model outputs into a probability distribution for multi-class problems
 - Cross-entropy = KL divergence (+ a constant) between the true and predicted distributions — this is *why* it's the right loss, not an arbitrary choice
 - Feature standardization = critical preprocessing step for gradient descent; the same variance idea reappears in weight init and batch norm
+- MLE has no finite maximizer on perfectly separable data — unregularized logistic regression weights diverge to infinity; L2 regularization is what guarantees convergence
+- Pearson correlation only detects linear relationships — near-zero correlation does not imply irrelevance
 
 ---
 

@@ -163,6 +163,51 @@ For long sequences (n=100): gradient from step 100 to step 1 ≈ 0
 
 This is why vanilla RNNs fail on long sequences.
 
+### Deriving BPTT in Full Matrix-Calculus Form
+
+The scalar sketch above (`∂hₜ/∂hₜ₋₁ = tanh'(hₜ) × Wₕ`) glosses over the fact that `hₜ` is a
+*vector* and `tanh'` applies element-wise — the correct object is a Jacobian, and getting
+its shape right is what makes the vanishing-gradient argument rigorous rather than
+hand-wavy.
+
+Start from the recurrence: `zₜ = Wₓxₜ + Wₕhₜ₋₁ + b`, `hₜ = tanh(zₜ)`. Differentiate `hₜ`
+with respect to `hₜ₋₁` using the chain rule through `zₜ`:
+```
+∂zₜ/∂hₜ₋₁ = Wₕ                                          (direct from the linear map)
+∂hₜ/∂zₜ   = diag(1 - tanh²(zₜ)) = diag(1 - hₜ²)         (element-wise tanh derivative)
+
+∂hₜ/∂hₜ₋₁ = diag(1 - hₜ²) · Wₕ                            (a matrix, not a scalar!)
+```
+Chaining this across `n` steps via the multivariable chain rule:
+```
+∂hₙ/∂h₁ = ∏_{t=2}^{n} [diag(1 - hₜ²) · Wₕ]
+```
+Take operator (spectral) norms of both sides. Since `1 - hₜ² ∈ (0,1]` for any real `hₜ`
+(equality only at `hₜ=0`), `‖diag(1-hₜ²)‖ ≤ 1` always, so:
+```
+‖∂hₙ/∂h₁‖ ≤ ∏_{t=2}^{n} ‖diag(1-hₜ²)‖ · ‖Wₕ‖ ≤ ‖Wₕ‖^(n-1)
+```
+**This inequality is the entire vanishing-gradient theorem in one line:** if the largest
+singular value of `Wₕ` is below 1, the upper bound shrinks geometrically in `n`; in
+practice the `diag(1-hₜ²)` factors are almost always strictly less than 1 too (any neuron
+that has saturated toward ±1 contributes a factor near 0), so real sequences vanish even
+faster than the `‖Wₕ‖^(n-1)` bound alone suggests.
+
+**Numeric example — 20 steps, quantifying the shrinkage.** Suppose (typical of a trained
+RNN with normalized weights) the spectral norm of `Wₕ` is 0.9, and hidden units typically
+sit around `hₜ ≈ 0.6` (a common operating point once tanh starts saturating), giving
+`1 - hₜ² = 1 - 0.36 = 0.64` at every step. The per-step shrink factor is
+`0.64 × 0.9 = 0.576`. Over 20 steps:
+```
+0.576^20 = e^(20·ln 0.576) = e^(20 × -0.5521) = e^(-11.04) ≈ 1.6 × 10⁻⁵
+```
+A gradient signal originating 20 steps in the future arrives at step 1 scaled down by a
+factor of **~0.000016** — for a loss gradient that started at, say, 1.0, the update to the
+weights responsible for information 20 steps back is on the order of `1.6e-5`, utterly
+swamped by numerical noise and unable to drive any learning. This is why vanilla RNNs
+empirically fail to learn dependencies spanning even a few dozen tokens, let alone the
+hundreds a document might need.
+
 ---
 
 ## LSTM — Long Short-Term Memory
@@ -204,6 +249,50 @@ This is the gradient highway: "just pass it through unchanged if nothing should 
 
 LSTMs can maintain memory over hundreds of time steps.
 ```
+
+### The Full Derivative — Why the Forget Gate Isn't the *Only* Term
+
+`∂cₜ/∂cₜ₋₁ = fₜ` is the commonly quoted result, but it's only the **direct** term — it
+treats `fₜ`, `iₜ`, `c̃ₜ` as if they were constants. They aren't: all three are functions of
+`hₜ₋₁`, and `hₜ₋₁ = oₜ₋₁ ⊙ tanh(cₜ₋₁)` depends on `cₜ₋₁` too. The correct total derivative,
+via the product rule and chain rule on `cₜ = fₜ⊙cₜ₋₁ + iₜ⊙c̃ₜ`:
+```
+∂cₜ/∂cₜ₋₁ = fₜ                                              ← direct path (cₜ₋₁ multiplies fₜ)
+          + [∂fₜ/∂hₜ₋₁ ⊙ cₜ₋₁ + ∂iₜ/∂hₜ₋₁ ⊙ c̃ₜ + iₜ ⊙ ∂c̃ₜ/∂hₜ₋₁] · ∂hₜ₋₁/∂cₜ₋₁
+```
+where `∂hₜ₋₁/∂cₜ₋₁ = oₜ₋₁ ⊙ (1 - tanh²(cₜ₋₁))`, and each gate's derivative w.r.t. `hₜ₋₁`
+carries its own sigmoid/tanh-derivative factor (e.g. `∂fₜ/∂hₜ₋₁ = fₜ(1-fₜ)·Wf`).
+
+**Why the direct term `fₜ` dominates in practice:** gates are sigmoids, and a well-trained
+LSTM drives them toward saturation (near 0 or 1) so the network's memory behavior is
+decisive rather than mushy. But `σ(z)(1-σ(z))` — the sigmoid derivative — is *maximized at
+0.25* when `σ(z)=0.5` and shrinks toward 0 as the gate saturates toward 0 or 1. So exactly
+when a gate is doing something decisive (fₜ≈0.95, say), its own derivative `∂fₜ/∂hₜ₋₁` is
+small (`0.95×0.05=0.0475`), which suppresses the extra "indirect" terms above relative to
+the direct `fₜ` term. This is why `∂cₜ/∂cₜ₋₁ ≈ fₜ` is a good approximation for a trained
+network even though it's not the literal total derivative — it's a consequence of gate
+saturation, not an algebraic identity.
+
+### Edge Case — LSTMs Can Still Vanish if the Forget Gate Is Badly Initialized
+
+The gradient highway argument assumes `fₜ` stays close to 1. If the forget gate's bias
+`bf` is initialized to 0 (a common default before this was understood as a pitfall),
+`fₜ = σ(Wf·[hₜ₋₁,xₜ] + 0)` starts centered around `σ(0) = 0.5` for small/random weights —
+already a 2× shrink per step, not the "≈1, no shrink" the architecture is famous for. Worse,
+if training pushes `fₜ` toward 0 for a subset of units (which happens when the network
+learns "aggressively forget the *previous* sentence at each period"), the multiplicative
+highway shrinks fast:
+```
+5 consecutive steps with fₜ ≈ 0.01 each (a nearly-fully-forgetting gate):
+  ∂c₅/∂c₀ ≈ f₁·f₂·f₃·f₄·f₅ = 0.01^5 = 1 × 10⁻¹⁰
+```
+That's a **10-billion-fold** attenuation over just 5 steps — far worse than the vanilla-RNN
+example above over 20 steps, because the forget gate's decay is *learned to be aggressive*
+rather than merely "not quite 1." This is exactly why the standard fix — initializing `bf`
+to a positive value (commonly **+1**, giving `σ(1) ≈ 0.731` at the start of training) — is
+in nearly every serious LSTM implementation: it biases the network toward "remember by
+default" so gradients have a fighting chance to flow before the network has learned when
+forgetting is actually appropriate.
 
 ### LSTM in PyTorch
 
@@ -336,6 +425,13 @@ class CharLM(nn.Module):
 - Bidirectional LSTM: processes sequence in both directions → richer context
 - `batch_first=True`: PyTorch LSTM expects (batch, seq, features) — cleaner
 - Transformers have replaced LSTMs for most NLP tasks but LSTMs remain relevant
+- BPTT's gradient norm is bounded by `‖Wₕ‖^(n-1)` (spectral norm of the recurrent weight,
+  raised to the number of steps) — a 20-step chain with spectral norm 0.9 and typical
+  tanh saturation shrinks gradients to ~1.6×10⁻⁵ of their original size
+- `∂cₜ/∂cₜ₋₁ ≈ fₜ` is an approximation, not an identity — it holds because gate saturation
+  suppresses the indirect terms through `hₜ₋₁`, not because those terms are zero
+- LSTMs still vanish if the forget gate is badly initialized or learns to be aggressive —
+  forget-gate bias is conventionally initialized to +1 specifically to prevent this
 
 ---
 
@@ -379,6 +475,149 @@ use attention which computes all pairwise interactions in parallel → 10-100× 
 (2) Long-range dependencies — attention directly connects any two positions regardless of
 distance (O(1) path). LSTMs must propagate information through many steps (O(n) path).
 Both make Transformers dramatically better for long documents and faster to train at scale.
+
+---
+
+## Failure Modes & Production War Stories
+
+- **Exploding gradients from an un-clipped RNN on a long time series.** A demand-forecasting
+  model trained on 200-step sequences produced `NaN` loss after ~300 training steps. Root
+  cause: while tanh's derivative bounds the *saturating* direction of BPTT, `Wₕ`'s spectral
+  norm had drifted above 1 (measured post-hoc at 1.4) during early training, so the same
+  product-of-terms argument that causes vanishing when `‖Wₕ‖<1` causes **exploding**
+  gradients when `‖Wₕ‖>1`: `1.4^200` overflows float32 (max ≈ 3.4×10³⁸) almost immediately
+  since `ln(1.4)×200 ≈ 67.3`, i.e. `e^67.3 ≈ 1.9×10²⁹` before any saturation from tanh even
+  kicks in. Diagnosed by logging the gradient norm every step — it grew geometrically for
+  ~15 steps before the loss became NaN. Fix: `torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)`,
+  a near-mandatory line for any RNN training loop.
+
+- **Silent accuracy loss from ignoring `enforce_sorted` / padding mask.** A sentiment
+  classifier's LSTM was fed padded sequences without `pack_padded_sequence`, so the LSTM
+  processed the zero-padding tokens as if they were real content. For a batch where 80% of
+  sequences were length 20 padded up to the batch max of 200, the model's hidden state at
+  the "last position" (used for classification) had been driven through 180 steps of
+  padding-token embeddings after the real content ended — effectively erasing the signal
+  from the actual sentence. Validation accuracy was 58% (barely above the 50% majority-class
+  baseline). Diagnosed by comparing `output[:, -1, :]` against `output` at the sequence's
+  *true* last real position (via the stored `lengths` tensor) — the two were numerically
+  very different for short sequences in a long-max batch. Fix: use `pack_padded_sequence`/
+  `pad_packed_sequence` (as shown above) so the LSTM never runs its recurrence over padding.
+
+- **Catastrophic forgetting from a zero-initialized forget-gate bias.** A document-level
+  language model plateaued in perplexity much earlier than a published baseline using
+  (nominally) the same architecture. The only difference: this implementation initialized
+  all LSTM biases to 0 (a common default), while the baseline initialized the forget-gate
+  bias to +1. Per the derivation above, `bf=0` starts the forget gate at `σ(0)=0.5`,
+  discarding roughly half the cell state's magnitude every step from the very first
+  gradient update — measured perplexity gap of roughly 15% relative at convergence. Fixed
+  by re-initializing `bf=1.0` for all LSTM layers (`for name, param in lstm.named_parameters(): if 'bias' in name: param.data[hidden_size:2*hidden_size].fill_(1.0)`,
+  since PyTorch concatenates `[input, forget, cell, output]` gate biases into one tensor).
+
+- **Bidirectional LSTM leaking future information into an autoregressive generation task.**
+  A team reused their bidirectional sentiment-classifier LSTM as the encoder for a
+  sequence-generation model and got suspiciously good training loss but garbage generated
+  text. Root cause: the backward-direction LSTM in a `bidirectional=True` module has, by
+  construction, already seen every token including ones the model is supposed to be
+  predicting — perfectly fine for classification (whole sequence is available at inference)
+  but a direct label leak for autoregressive generation, where only past tokens should be
+  visible. Diagnosed by checking training loss versus generation quality: training loss hit
+  0.02 (near-zero) astonishingly fast for a generation task, a red flag that the model had
+  access to information it shouldn't. Fix: use a unidirectional LSTM for any
+  autoregressive/generative task; reserve bidirectional processing for tasks where the full
+  sequence is genuinely available at inference time (classification, tagging).
+
+- **Hidden state not detached across truncated-BPTT windows causing a graph memory leak.**
+  A char-level LM trained on very long documents used truncated BPTT (splitting a long
+  sequence into chunks and carrying the hidden state across chunks for continuity) but
+  forgot to call `.detach()` on the carried-over hidden state between chunks. Each chunk's
+  backward pass tried to backpropagate through the *entire* history of chunks processed so
+  far in that epoch, since PyTorch's autograd graph kept growing. GPU memory usage grew
+  linearly with the number of chunks processed, exhausting a 16GB GPU after ~40 chunks (a
+  fixed per-chunk graph should have flat memory usage). Diagnosed via `torch.cuda.memory_allocated()`
+  logged every chunk, showing linear rather than flat growth. Fix:
+  `hidden = tuple(h.detach() for h in hidden)` between chunks, keeping the *values* for
+  continuity while cutting the *gradient graph*.
+
+---
+
+## Interview-Level Drills
+
+### D1. Derive the bound on the BPTT gradient norm and explain precisely what condition on the recurrent weight matrix causes vanishing gradients.
+
+**Answer:** `hₜ = tanh(Wₓxₜ + Wₕhₜ₋₁ + b)`, so `∂hₜ/∂hₜ₋₁ = diag(1-hₜ²)·Wₕ` by the chain
+rule. Chaining across `n` steps: `∂hₙ/∂h₁ = ∏_{t=2}^{n}[diag(1-hₜ²)·Wₕ]`. Taking operator
+norms, since `diag(1-hₜ²)` has entries in `(0,1]`, `‖∂hₙ/∂h₁‖ ≤ ‖Wₕ‖^(n-1)`. If the largest
+singular value of `Wₕ` is strictly less than 1, this upper bound shrinks geometrically with
+`n`, and since real hidden units are rarely exactly at `hₜ=0` (where `1-hₜ²=1` is maximal),
+the true gradient shrinks even faster than the bound. The vanishing condition is precisely
+`‖Wₕ‖ < 1` (spectral norm), compounded by tanh saturation.
+
+### D2. Why does `∂cₜ/∂cₜ₋₁ = fₜ` overstate how clean the LSTM's gradient highway actually is, and when does the approximation break down?
+
+**Answer:** That expression only captures the direct multiplicative path in
+`cₜ = fₜ⊙cₜ₋₁ + iₜ⊙c̃ₜ`; the full total derivative includes indirect terms through
+`∂fₜ/∂hₜ₋₁`, `∂iₜ/∂hₜ₋₁`, `∂c̃ₜ/∂hₜ₋₁` (all of which flow because `hₜ₋₁` depends on `cₜ₋₁`).
+The approximation is good specifically because sigmoid gates near saturation (`fₜ≈0` or
+`fₜ≈1`) have small derivatives (`σ'=σ(1-σ)` is maximized at 0.25 when `σ=0.5` and shrinks
+toward 0 at the extremes) — so a *confidently-set* gate suppresses the indirect terms. It
+breaks down when gates sit near 0.5 (undecided, e.g. early in training or with poor
+initialization), where the indirect terms are largest relative to the direct term and the
+"clean highway" story is least accurate.
+
+### D3. A vanilla RNN and an LSTM are both trained on a task requiring a 100-token dependency. Quantify why one works and the other doesn't.
+
+**Answer:** For the vanilla RNN, the gradient scales as `‖Wₕ‖^99` (99 intervening steps).
+Even with `‖Wₕ‖=0.95` (close to 1, a "well-behaved" weight matrix), `0.95^99 = e^(99×ln0.95)
+= e^(99×-0.0513) = e^(-5.08) ≈ 0.0062` — the gradient is already reduced by more than
+99% before accounting for any tanh saturation. For the LSTM, the cell-state path multiplies
+by `fₜ` at each step, but a well-trained forget gate for a task with a genuine 100-step
+dependency will learn `fₜ≈0.99` or higher for the relevant units (since forgetting the
+needed information would directly increase the loss), giving `0.99^99 = e^(99×-0.01005) =
+e^(-0.995) ≈ 0.37` — a 63% reduction, dramatically better than the RNN's 99.4% reduction
+over the same span, purely because the gate is a *learned, near-1* multiplier rather than a
+fixed sub-1 matrix norm.
+
+### D4. What breaks if you feed padded sequences directly into an `nn.LSTM` without `pack_padded_sequence`?
+
+**Answer:** The LSTM has no notion of "this token is padding" — it processes the
+zero-padding token embeddings exactly like real tokens, updating its hidden and cell state
+at every padded position. For a batch with highly variable sequence lengths (e.g. true
+length 20 padded to a batch max of 200), the state used for downstream prediction (often
+`output[:, -1, :]`, the "last" position) has been driven through up to 180 additional
+recurrent steps of pure padding after the real content ended, which can substantially
+corrupt or wash out the signal accumulated from the actual sequence — for short sequences
+in a long-max-length batch this can reduce classification accuracy to barely above the
+majority-class baseline. `pack_padded_sequence` tells cuDNN's LSTM kernel to skip
+computation past each sequence's true length entirely, so both correctness and speed are
+fixed together.
+
+### D5. Why is a bidirectional LSTM the wrong choice for an autoregressive text generation model, even though it improves classification accuracy?
+
+**Answer:** A bidirectional LSTM's backward-direction pass processes the sequence from the
+end to the start, meaning at any given position it has already incorporated information
+from every *future* token. For classification (the whole input is available before making
+one prediction) this is a pure benefit — richer context, no leakage, since there's no
+"future" relative to the single prediction being made. For autoregressive generation, the
+model must predict token `t` using only tokens `1..t-1`; a bidirectional encoder violates
+this by construction, giving the model access to the exact tokens it's being asked to
+predict during training (hence anomalously low training loss) while being unable to
+replicate that access at inference (when future tokens don't exist yet) — producing a
+train/inference mismatch that manifests as garbage generated text despite good training
+metrics.
+
+### D6. You're using truncated BPTT and carrying the hidden state across chunks for continuity. What's the one-line bug that causes GPU memory to grow without bound, and why?
+
+**Answer:** Forgetting to `.detach()` the hidden (and cell) state before passing it into
+the next chunk. PyTorch's autograd builds a computation graph lazily as tensors are used;
+if the hidden state carried into chunk `k+1` still has `.grad_fn` pointing back into chunk
+`k`'s graph, then chunk `k+1`'s backward pass — intended to only backprop through chunk
+`k+1` — will keep walking backward through every previous chunk's graph as well, and none
+of that memory is freed until the *entire* accumulated graph is eventually backpropped
+through (or never, if training continues indefinitely). The fix,
+`hidden = tuple(h.detach() for h in hidden)`, keeps the numerical *values* for state
+continuity across chunks while severing the gradient graph, so each chunk's backward pass
+only touches that chunk's own computation — restoring flat, chunk-count-independent memory
+usage.
 
 ---
 

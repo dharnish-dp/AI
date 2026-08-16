@@ -140,6 +140,121 @@ X_encoded = te.fit_transform(X, y)
 # DANGER: data leakage if not done with CV. Use sklearn's TargetEncoder (v1.3+).
 ```
 
+### Deriving Smoothed Target Encoding From First Principles
+
+The naive target encoding `mean(y | category=c)` is dangerous for rare categories.
+If a city has only 2 rows and both happened to churn, naive encoding says
+"this city → 100% churn," which is almost certainly noise, not signal.
+
+The fix is a Bayesian shrinkage estimate — pull small-sample category means toward
+the global mean, with the pull strength inversely proportional to sample size.
+Derive it as a weighted average of two beliefs: the category's own mean and your
+prior belief (the global mean), weighted by how much evidence you have:
+
+```
+Let:
+  n_c    = number of rows in category c
+  ȳ_c    = mean of y within category c   (the "local" evidence)
+  ȳ      = global mean of y over all rows  (the "prior")
+  m      = smoothing parameter (an equivalent number of "pseudo-observations" of the prior)
+
+We want an estimator that behaves like:
+  n_c → ∞  ⟹  encoded value → ȳ_c        (trust the data fully)
+  n_c → 0  ⟹  encoded value → ȳ          (fall back to the prior)
+
+This is exactly what you get from a weighted average with weight n_c on the local
+mean and weight m on the prior mean:
+
+  encoded(c) = (n_c × ȳ_c + m × ȳ) / (n_c + m)
+
+Proof this satisfies both limits:
+  n_c → ∞:  (n_c×ȳ_c + m×ȳ)/(n_c+m) → (n_c×ȳ_c)/(n_c) = ȳ_c   ✓
+  n_c → 0:  (0×ȳ_c + m×ȳ)/(0+m)     = ȳ                        ✓
+```
+
+**Worked numerical example.** Global churn rate ȳ = 0.20 (20% of all customers churn).
+Smoothing parameter m = 10 (treat the prior as "worth" 10 pseudo-customers).
+
+```
+City A: n_c = 500 customers, ȳ_c = 0.35 (35% churned)
+  encoded(A) = (500×0.35 + 10×0.20) / (500+10)
+             = (175.0 + 2.0) / 510
+             = 177.0 / 510 = 0.3471
+  → barely pulled from 0.35 to 0.347 — tons of evidence, trust the data
+
+City B: n_c = 3 customers, ȳ_c = 1.00 (all 3 churned)
+  encoded(B) = (3×1.00 + 10×0.20) / (3+10)
+             = (3.0 + 2.0) / 13
+             = 5.0 / 13 = 0.3846
+  → pulled hard from 1.00 down to 0.385 — 3 data points can't override the prior
+
+Compare to naive target encoding (no smoothing):
+  City A naive = 0.35   (same, enough data)
+  City B naive = 1.00   (dangerously overconfident — the model would learn
+                          "City B customers always churn" from 3 noisy rows)
+```
+
+This shrinkage formula is the same mathematical object as Laplace smoothing in
+Naive Bayes and the same idea behind empirical Bayes — pull a noisy small-sample
+estimate toward a stable prior, proportional to how little evidence you have.
+
+---
+
+## Comparing Scalers on Data With a Real Outlier — A Harder Case
+
+The earlier StandardScaler example used clean data. Now break it with one outlier,
+which is the case that actually bites in production.
+
+```
+Raw column "income":  [42000, 45000, 48000, 51000, 980000]
+                                                    ^^^^^^ data entry error (extra zero)
+
+StandardScaler (mean, std):
+  mean = (42000+45000+48000+51000+980000)/5 = 1,166,000/5 = 233,200
+  variance = mean of (x - mean)²:
+    (42000-233200)² = (-191200)² = 36,557,440,000
+    (45000-233200)² = (-188200)² = 35,419,240,000
+    (48000-233200)² = (-185200)² = 34,299,040,000
+    (51000-233200)² = (-182200)² = 33,196,840,000
+    (980000-233200)² = (746800)² = 557,710,240,000
+  sum = 697,182,800,000 → variance = 139,436,560,000 → std ≈ 373,412
+
+  scaled = (x - 233200) / 373412:
+    42000  → -0.512
+    45000  → -0.504
+    48000  → -0.496
+    51000  → -0.488
+    980000 → +2.000
+
+RESULT: the four legitimate values are all squeezed into [-0.512, -0.488] — a
+range of only 0.024 — while the one bad row eats the entire dynamic range.
+Any model trained on this scaling effectively cannot distinguish between the
+four real incomes at all.
+
+RobustScaler (median, IQR) on the SAME data:
+  sorted: [42000, 45000, 48000, 51000, 980000]
+  median = 48000
+  Q1 (25th pct) ≈ 45000,  Q3 (75th pct) ≈ 51000
+  IQR = 51000 - 45000 = 6000
+
+  scaled = (x - median) / IQR:
+    42000  → (42000-48000)/6000  = -1.000
+    45000  → (45000-48000)/6000  = -0.500
+    48000  → (48000-48000)/6000  =  0.000
+    51000  → (51000-48000)/6000  =  0.500
+    980000 → (980000-48000)/6000 = 155.33   (still huge, but doesn't distort the others)
+
+RESULT: the four legitimate incomes now span [-1.0, 0.5] — the full working
+range is preserved. The outlier is still visibly extreme (that's correct — it
+IS extreme) but it no longer destroys every other value's scale.
+```
+
+**The mechanism, stated precisely:** StandardScaler's mean and std are both
+non-robust statistics — a single point can shift the mean by an unbounded amount
+and inflate the std by an unbounded amount (breakdown point of 0%). Median and
+IQR have a breakdown point of 25–50%: up to a quarter of the data can be
+arbitrarily corrupted before the statistic itself becomes unreliable.
+
 ---
 
 ## Numerical Feature Transformations
@@ -354,6 +469,40 @@ print(f"Optimal features: {rfe.n_features_}")
 print(f"Selected: {np.array(feature_names)[rfe.support_]}")
 ```
 
+### Computing an ANOVA F-statistic By Hand — What `SelectKBest(f_classif)` Actually Does
+
+`f_classif` ranks features by the ratio of between-class variance to within-class
+variance. Work a tiny example: a binary feature `x` (say, "num_logins_last_week") with
+two classes (churned=0, churned=1), 3 samples each.
+
+```
+Class 0 (not churned): x = [8, 10, 12]   → mean₀ = 10.0
+Class 1 (churned):     x = [2, 3, 4]     → mean₁ = 3.0
+Overall mean (all 6):  x̄ = (8+10+12+2+3+4)/6 = 39/6 = 6.5
+
+BETWEEN-class sum of squares (SSB): how far each class mean is from the grand mean,
+weighted by group size:
+  SSB = n₀(mean₀-x̄)² + n₁(mean₁-x̄)²
+      = 3×(10.0-6.5)² + 3×(3.0-6.5)²
+      = 3×12.25 + 3×12.25 = 36.75 + 36.75 = 73.5
+
+WITHIN-class sum of squares (SSW): variance of each point around its OWN class mean:
+  Class 0: (8-10)²+(10-10)²+(12-10)² = 4+0+4 = 8
+  Class 1: (2-3)²+(3-3)²+(4-3)²      = 1+0+1 = 2
+  SSW = 8 + 2 = 10
+
+F-statistic = (SSB / (k-1)) / (SSW / (n-k))     k=2 classes, n=6 samples
+            = (73.5 / 1) / (10 / 4)
+            = 73.5 / 2.5 = 29.4
+```
+
+An F-statistic of 29.4 is large — it says the between-class separation (73.5) is
+nearly 30x the within-class noise (2.5 per degree of freedom), so this feature is a
+strong discriminator, and `SelectKBest` would rank it highly. Compare mentally to a
+useless feature where class means are nearly identical: SSB would be near 0, F would
+be near 0, and `SelectKBest` would correctly rank it near the bottom — this is the
+entire mechanism behind the "ANOVA F-test" filter method, not a black box.
+
 ---
 
 ## Summary
@@ -406,6 +555,152 @@ learns to use a feature that won't exist at prediction time (you predict default
 before you know the loan status). Feature leakage produces models that look perfect
 in evaluation but fail completely in production. Always check: "would I know this
 feature value at the time I'm making the prediction?"
+
+---
+
+## Failure Modes & Production War Stories
+
+**1. Target encoding leaked the label through K-fold CV boundaries (AUC 0.94 in CV, 0.61 in prod).**
+Root cause: the team computed target encoding once on the full training set, THEN ran
+`cross_val_score`. Every fold's "validation" rows had already influenced the encoding
+that the model saw during that fold's training — the encoding for a rare category with
+n_c=4 was computed using all 4 rows including the ones in the validation fold, so the
+validation mean leaked directly into the feature. Diagnosis: CV AUC of 0.94 with only
+logistic regression on tabular data was a red flag (too good for the model complexity).
+Fix: compute target encoding INSIDE each CV fold using only that fold's training rows
+(sklearn's `TargetEncoder` with `cv` parameter does this correctly by default since 1.3).
+Production AUC dropped to a realistic 0.61 after the fix — a 33-point gap between the
+leaky and honest numbers.
+
+**2. RobustScaler silently changed model rankings after a schema migration added a units bug.**
+A sensor pipeline switched from reporting `pressure_kpa` to `pressure_pa` (a 1000x unit
+change) without updating the feature name. Because the team used RobustScaler (median/IQR),
+the model kept working — median and IQR both scaled by 1000 too, so `(x-median)/IQR` was
+numerically identical before and after the bug. This masked the bug for 4 months; it was
+only caught when a downstream feature (`pressure_per_volume`, a raw ratio, not scaled)
+started producing predictions 1000x too large. Lesson: robust scalers make some bugs
+invisible precisely because they're doing their job (removing scale sensitivity) — always
+also log raw feature statistics (min/max/mean) per batch to catch unit/schema drift that
+scaling would otherwise hide.
+
+**3. One-hot encoding a 50,000-category "product_sku" feature caused a 40x training slowdown and OOM on a 16GB machine.**
+Root cause: `OneHotEncoder` on 50,000 unique SKUs across 2M rows created a sparse matrix
+with 2,000,000 × 50,000 = 100 billion entries (even sparse, the metadata overhead and
+downstream dense operations in a gradient boosting library exceeded memory). Diagnosis:
+`X.shape` after `ohe.fit_transform` showed 50,000+ columns; `nbytes` on the resulting
+array explained the OOM immediately. Fix: switched to target encoding (1 column) plus a
+frequency-encoding fallback for SKUs the encoder hadn't seen — cut memory by ~4 orders of
+magnitude and training time from ~90 minutes to ~2 minutes.
+
+**4. A missingness indicator became the single most important feature — and revealed a broken upstream ETL job, not a genuine signal.**
+`account_age_was_missing` had a feature importance of 0.41 (higher than any real feature)
+in a churn model. Root cause: a join in the ETL pipeline silently dropped rows for accounts
+created before a schema migration date, so "missing account_age" was actually 100%
+correlated with "account created before 2023-01-01" — a covariate-shift artifact, not
+a real churn signal. Diagnosis: cross-tabulating the missingness indicator against
+account creation timestamps showed a hard cutoff at the exact migration date. Fix: fixed
+the ETL join, backfilled the affected 8% of rows, and the missingness indicator's
+importance dropped to 0.02 (its true, minor signal).
+
+**5. Log-transforming a feature that already contained negative values silently produced NaNs that were mean-imputed away, hiding the bug for weeks.**
+`df['log_profit'] = np.log1p(df['profit'])` was applied to a "profit" column that could be
+negative (losses). `log1p(x)` is undefined for x < -1, producing NaN. Because a
+downstream `SimpleImputer(strategy='mean')` ran right after, the NaNs were silently
+filled with the mean of the (correctly computed) log values, giving every loss-making
+row an artificially moderate feature value instead of a strongly negative one. Diagnosis:
+model consistently underestimated losses; plotting `log_profit` distribution showed a
+suspicious spike exactly at the imputed mean value. Fix: use `np.sign(x) * np.log1p(np.abs(x))`
+for features that can be negative, or shift the feature to be non-negative before
+log-transforming, and always check `np.isnan(X).sum()` immediately after any transform,
+before imputation runs.
+
+---
+
+## Interview-Level Drills
+
+### D1. Derive the smoothed target-encoding formula from a Bayesian perspective and show why it reduces to naive target encoding as n → ∞.
+
+**Answer:** Treat the true category mean as an unknown parameter θ_c with a prior
+belief centered at the global mean ȳ, and treat the m "pseudo-observations" as encoding
+the strength of that prior (equivalent to a Beta/Normal-conjugate setup for a mean).
+The posterior mean under a conjugate update is a precision-weighted average of the prior
+mean and the sample mean: `posterior_mean = (n_c·ȳ_c + m·ȳ)/(n_c + m)`, where n_c acts as
+the "precision" (amount of evidence) of the sample mean and m is the precision of the
+prior. As n_c → ∞, the n_c·ȳ_c term dominates the numerator and n_c dominates the
+denominator, so the ratio → ȳ_c — the prior's influence vanishes because it's a constant
+amount of evidence (m) being swamped by an unbounded amount of real evidence (n_c). As
+n_c → 0, the m·ȳ term dominates both, so the ratio → ȳ. This is structurally identical
+to Laplace smoothing in Naive Bayes, where m plays the role of the smoothing pseudocount.
+
+### D2. Why does StandardScaler have a breakdown point of 0%, and what does that mean numerically?
+
+**Answer:** Breakdown point is the smallest fraction of corrupted data that can make an
+estimator arbitrarily wrong. StandardScaler's mean is `Σx_i / n` — a single point x_k
+replaced by any value M makes the mean shift by `(M - x_k)/n`, which is UNBOUNDED as
+M → ∞. So even one corrupted point (1/n of the data, → 0% as n → ∞) can send the mean
+to infinity. Std is even more sensitive since it involves squared deviations from an
+already-corrupted mean. Median has a 50% breakdown point: you'd need to corrupt more
+than half the data before the median itself becomes unbounded, because the median is
+defined by ORDER (position), not by SUM — no single value, however extreme, can move the
+middle-ranked element past where the true middle values sit, unless more than half the
+data is corrupted.
+
+### D3. You one-hot encode a categorical feature with sklearn's `OneHotEncoder(handle_unknown='ignore')` in production. A category appears at inference time that never appeared in training. What happens numerically, and is that the right behavior?
+
+**Answer:** With `handle_unknown='ignore'`, the unseen category produces an all-zero
+row for that feature's one-hot block (none of the learned columns fire). This is
+equivalent to a category with zero signal in every dimension the model was trained on
+— the model treats it identically to whichever category the intercept/bias term
+implicitly represents. Whether this is "right" depends on the base rate for unseen
+categories: if 0.1% of production traffic is truly novel categories, an all-zero
+encoding is an acceptable default. If instead a large fraction of inference-time
+categories are unseen (e.g., you're onboarding new product SKUs constantly), this
+silently degrades a meaningful chunk of predictions to a generic baseline — the fix is
+to retrain more frequently, or fall back to frequency/target encoding for that feature
+instead of one-hot.
+
+### D4. What breaks in a feature pipeline at 10x data scale that didn't break at the original scale?
+
+**Answer:** Several mechanisms: (1) `OneHotEncoder` on a categorical column whose
+cardinality grows with data volume (e.g., user IDs) — the encoded matrix grows
+O(n_rows × n_categories), and n_categories itself grows with n_rows, giving
+super-linear memory growth, not linear. (2) `KNNImputer` has O(n²) pairwise-distance
+cost in the naive implementation — 10x the rows means up to 100x the compute for
+imputation alone. (3) Target encoding computed via a naive groupby-then-merge can hit
+memory limits when the number of distinct groups times the number of CV folds grows.
+(4) `PolynomialFeatures(degree=2)` on d features produces O(d²) columns regardless of
+row count, but at 10x rows, previously-tractable O(d²) column counts can now exceed
+available RAM when combined with the larger row count. The fix pattern across all four:
+switch to streaming/incremental fits (e.g., `partial_fit`), approximate algorithms
+(approximate nearest neighbors for imputation), or algorithms with sub-quadratic scaling.
+
+### D5. A model's cross-validated AUC is 0.97 for a "will this customer default" problem. What's the first feature-engineering-specific thing you check before believing this number?
+
+**Answer:** Check every feature for temporal validity — for each feature, ask "was this
+value known at the moment the prediction would actually be made, or does it require
+information from after the prediction point (or from the outcome itself)?" Concretely:
+sort features by their correlation with the target and manually inspect the top 3–5 for
+any name suggesting downstream information (`_status`, `_outcome`, `_flag`,
+`resolved_date`, anything computed after loan origination). An AUC of 0.97 on a
+default-prediction task (where realistic AUCs are typically 0.70–0.85) is a strong prior
+that at least one feature encodes the outcome, directly or through a near-deterministic
+proxy — this is the single most common cause of "too good to be true" tabular ML results.
+
+### D6. Derive why adding an interaction feature `x1 × x2` can let a linear model fit data that it otherwise couldn't, using the XOR-style example y = 1 if (x1>0) XOR (x2>0) else 0.
+
+**Answer:** A linear model computes `ŷ = w0 + w1·x1 + w2·x2`, which is a linear function
+of the inputs — its decision boundary `w0 + w1·x1 + w2·x2 = 0` is a single straight line,
+which provably cannot separate the four XOR quadrants (this is the same argument as
+Lesson 12's XOR proof). Now add the interaction term: `ŷ = w0 + w1·x1 + w2·x2 + w3·(x1·x2)`.
+The product `x1·x2` is positive when x1 and x2 have the SAME sign and negative when they
+have OPPOSITE signs — which is exactly the XOR label structure (same-sign quadrants are
+one class, opposite-sign quadrants are the other). Setting w1=w2=0, w3=-1, w0=0 gives
+`ŷ = -x1·x2`, which is positive (predict class 1) exactly when x1,x2 have opposite signs
+— solving XOR with a linear model in the augmented feature space. This is precisely why
+tree-based models, which discover multiplicative-like interactions automatically via
+sequential splits, often dominate linear models on tabular data without manual feature
+engineering — but manual interaction terms let a linear model recover the same expressive
+power for the specific interactions you think to create.
 
 ---
 

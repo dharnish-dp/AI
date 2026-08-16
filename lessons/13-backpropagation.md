@@ -134,6 +134,67 @@ Gradient descent update (lr=0.1):
 
 ---
 
+## Harder Case: Vanishing Gradient Through 3 Sigmoid Layers, By Hand
+
+The single-neuron example above had one layer, so nothing could vanish. Now chain
+THREE sigmoid layers together — one scalar path — and watch the gradient shrink at
+each step, with exact numbers, to see the 0.25^depth mechanism concretely instead
+of just as an asymptotic claim.
+
+```
+Setup: a 1-1-1-1 network (one scalar unit per layer), all sigmoid activations.
+  w1=0.8, w2=0.8, w3=0.8 (all biases = 0, for simplicity), input x=1.0, target y=1
+
+FORWARD
+  z1 = w1×x        = 0.8×1.0 = 0.8
+  a1 = σ(0.8)      = 1/(1+e^-0.8) = 1/(1+0.4493) = 0.6900
+
+  z2 = w2×a1       = 0.8×0.6900 = 0.5520
+  a2 = σ(0.5520)   = 1/(1+e^-0.552) = 1/(1+0.5758) = 0.6347
+
+  z3 = w3×a2       = 0.8×0.6347 = 0.5078
+  a3 = σ(0.5078)   = 1/(1+e^-0.5078) = 1/(1+0.6018) = 0.6243
+
+  L = -log(a3) = -log(0.6243) = 0.4710      (BCE with y=1)
+
+BACKWARD — trace ∂L/∂w1, the EARLIEST weight, through all three sigmoid layers
+  ∂L/∂a3 = -1/a3 = -1/0.6243 = -1.6018
+  ∂a3/∂z3 = a3(1-a3) = 0.6243×0.3757 = 0.2346          ← sigmoid gradient, layer 3
+  ∂L/∂z3 = -1.6018 × 0.2346 = -0.3758   [shortcut check: a3-y = 0.6243-1 = -0.3757 ✓]
+
+  ∂z3/∂a2 = w3 = 0.8
+  ∂L/∂a2 = -0.3758 × 0.8 = -0.3006
+
+  ∂a2/∂z2 = a2(1-a2) = 0.6347×0.3653 = 0.2319          ← sigmoid gradient, layer 2
+  ∂L/∂z2 = -0.3006 × 0.2319 = -0.0697
+
+  ∂z2/∂a1 = w2 = 0.8
+  ∂L/∂a1 = -0.0697 × 0.8 = -0.0558
+
+  ∂a1/∂z1 = a1(1-a1) = 0.6900×0.3100 = 0.2139          ← sigmoid gradient, layer 1
+  ∂L/∂z1 = -0.0558 × 0.2139 = -0.01193
+
+  ∂z1/∂w1 = x = 1.0
+  ∂L/∂w1 = -0.01193 × 1.0 = -0.01193
+
+COMPARE to ∂L/∂w3 (the LAST weight, closest to the loss):
+  ∂L/∂w3 = ∂L/∂z3 × ∂z3/∂w3 = -0.3758 × a2 = -0.3758 × 0.6347 = -0.2385
+```
+
+`∂L/∂w3 = -0.2385` versus `∂L/∂w1 = -0.01193` — the earliest weight's gradient is
+about **20x smaller** than the last weight's, after only 3 layers, purely from
+multiplying three sigmoid-gradient factors (0.2346 × 0.2319 × 0.2139 ≈ 0.01164,
+close to the "each factor ≤ 0.25" bound of `0.25³=0.0156`) into the chain. With a
+learning rate of 0.1, `w3` moves by `0.1×0.2385=0.0239` per step while `w1` moves by
+only `0.1×0.01193=0.00119` per step — **w1 learns 20x slower than w3 on every single
+update**, which is the vanishing gradient problem stated as a concrete, checkable
+ratio rather than an abstract claim. Extending this same arithmetic to 10 layers
+(0.25^10 ≈ 1e-6, and real sigmoid gradients at typical operating points are usually
+well below the 0.25 maximum) is exactly why 10+ layer sigmoid networks were
+considered essentially untrainable before ReLU and batch norm became standard.
+
+---
+
 ## Local Gradients — The Key Abstraction
 
 Each operation node has a simple local gradient. Backprop multiplies them together.
@@ -153,6 +214,44 @@ Sum           z = Σaᵢ           ∂z/∂aᵢ = 1 (for all i)
 
 Backprop is just multiplying these local gradients together along the path from
 loss to each weight.
+
+### Deriving the MatMul Gradient Rule From Index Notation
+
+The table states `∂L/∂A = (∂L/∂Z) @ B.T` for `Z = A @ B` without proof. Derive it
+by writing the matmul out in scalar index notation and applying the chain rule term by term.
+
+```
+Z = A @ B  means, element by element:  Z_{ik} = Σⱼ A_{ij} B_{jk}
+  (A is shape (m,n), B is shape (n,p), Z is shape (m,p))
+
+We know dL/dZ (call it G, same shape as Z: (m,p)). We want dL/dA (shape (m,n)).
+
+By the multivariate chain rule, summing over every place A_{ij} appears in Z:
+  ∂L/∂A_{ij} = Σ_k (∂L/∂Z_{ik}) × (∂Z_{ik}/∂A_{ij})
+
+Now compute the local term ∂Z_{ik}/∂A_{ij}. Since Z_{ik} = Σₗ A_{iℓ}B_{ℓk}:
+  ∂Z_{ik}/∂A_{ij} = B_{jk}          (only the ℓ=j term survives; all others are constants w.r.t. A_{ij})
+
+Substitute back:
+  ∂L/∂A_{ij} = Σ_k G_{ik} × B_{jk} = Σ_k G_{ik} (B.T)_{kj}
+
+This is EXACTLY the definition of matrix multiplication (G @ B.T)_{ij}:
+  ∂L/∂A_{ij} = (G @ B.T)_{ij}   for every i,j
+  ⟹  ∂L/∂A = G @ B.T = (∂L/∂Z) @ B.T                    ∎  (matches the table)
+```
+
+The `∂L/∂B = A.T @ (∂L/∂Z)` rule follows by the identical argument, differentiating
+w.r.t. `B_{jk}` instead of `A_{ij}`:
+
+```
+∂Z_{ik}/∂B_{jk'} = A_{ij} if k=k' else 0
+∂L/∂B_{jk} = Σᵢ G_{ik} × A_{ij} = Σᵢ (A.T)_{ji} G_{ik} = (A.T @ G)_{jk}
+⟹  ∂L/∂B = A.T @ (∂L/∂Z)                                 ∎
+```
+
+This is worth internalizing because every deep learning framework's matmul backward
+function is a direct, unmodified implementation of these two lines — there is no
+additional cleverness hidden inside `torch.matmul`'s `.backward()`.
 
 ---
 
@@ -344,6 +443,158 @@ existing gradients from the first call. Over multiple training steps without zer
 grow unboundedly. `zero_grad()` resets all `.grad` to zero so each step's gradient is computed
 fresh. This design (accumulation) is intentional — useful for gradient accumulation across
 micro-batches, but requires explicit zeroing for standard training.
+
+---
+
+## Failure Modes & Production War Stories
+
+**1. A gradient-check utility reported relative error 3.2e-3 (borderline) that turned out to be a real bug, not floating-point noise.**
+The team's `relu_grad` used `(z >= 0)` instead of `(z > 0)`, matching neither PyTorch's
+convention nor causing catastrophic failure — training "worked," just slightly worse
+than a reference implementation. The gradient check (comparing numerical vs analytical
+gradients, threshold 1e-5 for "good") flagged 3.2e-3, which the team initially dismissed
+as float32 imprecision. Diagnosis: switching the gradient check to float64 (numpy
+`dtype=np.float64`) kept the SAME 3.2e-3 discrepancy — ruling out floating-point noise,
+since true numerical noise shrinks by orders of magnitude when precision increases, but
+a real algorithmic bug does not. Fix: corrected the boundary convention; relative error
+dropped to 4e-9 (real float64 noise level) after the fix.
+
+**2. Training was 6x slower than expected because `torch.no_grad()` was missing during validation, silently building a full computational graph every eval step.**
+Root cause: the validation loop called `model(X_val)` without wrapping it in
+`torch.no_grad()` (or `model.eval()` + no_grad together), so PyTorch tracked every
+operation for a graph it would never call `.backward()` on. For a model with 50M
+parameters evaluated on a 20% validation split every epoch, this doubled memory
+pressure (activations retained for a backward pass that never happened) and added
+measurable overhead building/tearing down graph nodes. Diagnosis: profiling showed
+validation steps taking nearly as long as training steps despite doing no backward
+pass — a red flag, since forward-only should be roughly 1/3 the cost of forward+backward
+(per the FLOP accounting in Lesson 12's drills). Fix: added `with torch.no_grad():`
+around the entire validation loop; validation epoch time dropped from 45s to 12s.
+
+**3. Exploding gradients caused loss to become NaN at exactly epoch 47, always — a suspiciously precise, reproducible failure.**
+The reproducibility (same epoch every run, same seed) ruled out random noise as the
+cause and pointed to a deterministic interaction between the learning rate schedule
+and a specific weight configuration. Root cause: a cosine-annealing schedule
+INCREASED the effective learning rate briefly during a restart cycle at epoch 47,
+right as weight norms in one layer had grown large from earlier unclipped updates —
+the combination pushed a matmul's output past float32's range (~3.4e38), producing
+inf, and `inf × 0` or `inf - inf` in the next operation produced NaN. Diagnosis:
+logging `torch.isnan(loss)` alongside per-layer weight norms showed one layer's
+weight norm growing monotonically from epoch 1 to 47, crossing a threshold right
+before the NaN. Fix: added `clip_grad_norm_(model.parameters(), max_norm=1.0)` before
+every `optimizer.step()`; the same run trained past epoch 47 with no NaN, confirming
+the diagnosis.
+
+**4. A custom loss function's backward pass was correct in isolation but produced wrong gradients when composed with a downstream layer — a chain-rule composition bug, not a local bug.**
+The custom loss's local gradient `∂L/∂ŷ` was independently unit-tested and correct.
+But the model still trained incorrectly. Root cause: the custom loss was applied to
+`log_softmax` outputs under the (undocumented) assumption that inputs were raw logits,
+so the actual composed gradient through `∂L/∂ŷ × ∂ŷ/∂z` double-counted a log operation
+that had already been applied upstream — each piece was locally correct, but the two
+pieces together implemented the wrong composite function. Diagnosis: full end-to-end
+gradient check (input to loss, not just the loss function alone) caught a ~40%
+relative error, while a check of the loss function's local gradient in isolation
+showed near-zero error — proving the bug lived in the INTERFACE between two correct
+components, not in either component itself. Fix: standardized on raw logits as the
+loss function's input contract everywhere in the codebase, removing the redundant log.
+
+**5. Mixed-precision (fp16) training produced silently wrong gradients for small-magnitude weights, invisible until a downstream metric regressed 2 weeks later.**
+fp16 has a much smaller representable range and precision than fp32. Gradients on
+the order of 1e-6 to 1e-8 (common in later stages of training as the loss surface
+flattens) underflowed to exactly 0.0 in fp16, silently halting updates for the
+affected weights — no error, no NaN, just quietly frozen parameters. Diagnosis:
+comparing final weight values between an fp16 run and an fp32 run on the same seed
+showed a subset of weights identical to their INITIALIZATION values in the fp16 run
+— i.e., those weights never moved at all. Fix: switched to automatic mixed precision
+with gradient scaling (`torch.cuda.amp.GradScaler`), which multiplies the loss by a
+large scale factor before `.backward()` specifically to lift small gradients out of
+fp16's underflow range, then unscales before the optimizer step.
+
+---
+
+## Interview-Level Drills
+
+### D1. Derive, from the chain rule, why the combined gradient of binary cross-entropy loss through a sigmoid is exactly `(a - y)`, showing every algebraic step (not just citing the result).
+
+**Answer:**
+```
+L = -[y log(a) + (1-y) log(1-a)],  a = σ(z)
+
+∂L/∂a = -[y/a - (1-y)/(1-a)] = -y/a + (1-y)/(1-a)
+
+∂a/∂z = a(1-a)     (standard sigmoid derivative, itself derivable from
+                     d/dz [1/(1+e^-z)] = e^-z/(1+e^-z)² = a(1-a))
+
+∂L/∂z = ∂L/∂a × ∂a/∂z
+      = [-y/a + (1-y)/(1-a)] × a(1-a)
+      = -y/a × a(1-a) + (1-y)/(1-a) × a(1-a)
+      = -y(1-a) + (1-y)a
+      = -y + ya + a - ya
+      = a - y                                    ∎
+```
+The `ya` terms cancel exactly, leaving the remarkably simple `a - y`. This cancellation
+is why BCE is specifically paired with sigmoid (and categorical cross-entropy with
+softmax, by an analogous derivation) — the gradient signal is clean and well-scaled by
+construction, not an accident of convenient notation.
+
+### D2. Why is backprop O(n) in the number of parameters while numerical differentiation is O(n²)? Be precise about what "n" refers to in each factor.
+
+**Answer:** Numerical differentiation needs one forward pass PER PARAMETER (perturb
+w_i, run forward, measure ΔL) — that's n forward passes, and each forward pass itself
+costs O(n) work (roughly proportional to the number of parameters/connections it
+touches, from the matmul FLOP counts). So total cost is `n forward passes × O(n) per
+pass = O(n²)`. Backprop computes the gradient for ALL n parameters using exactly one
+forward pass (O(n)) plus one backward pass (O(n), per Lesson 12's ~2x-forward
+derivation) — total O(n), independent of how many separate parameters you need
+gradients for, because the chain rule reuses the same intermediate `∂L/∂Z` values for
+every weight matrix feeding into that Z. The "n²  vs n" comparison is really "n forward
+passes of cost n" vs "1 backward pass of cost n" — backprop's advantage comes from
+sharing computation across parameters, not from a fundamentally cheaper single operation.
+
+### D3. Your gradient check passes with relative error 1e-7 in float64 but fails with relative error 5e-3 in float32, using the identical model and identical epsilon. What does this tell you, and what would you change?
+
+**Answer:** This is expected, not a bug — it's a statement about floating-point
+precision, not about correctness of the analytical gradient. Float32 has ~7 decimal
+digits of precision; the finite-difference numerical gradient `(L(w+ε)-L(w-ε))/(2ε)`
+involves subtracting two nearly-equal numbers (catastrophic cancellation), amplifying
+float32's relative rounding error by roughly `1/ε` in the worst case. With a typical
+`ε=1e-5` and float32 epsilon ~1e-7, the numerical gradient itself carries error on the
+order of `1e-7/1e-5 = 1e-2` relative — consistent with the observed 5e-3. The fix isn't
+to distrust the analytical gradient; it's to always run gradient checks in float64 (as
+in war story #1 above), and/or increase ε slightly to balance truncation error (which
+grows with ε) against cancellation error (which shrinks with ε) — the optimal ε for
+float64 finite differences is typically around 1e-5 to 1e-7; for float32 you'd need a
+different, usually larger, ε or you'll always see this artifact regardless of whether
+the code is correct.
+
+### D4. In a computational graph where one intermediate value `A` is used as input to THREE different downstream operations, how does backprop combine the gradients flowing back from each, and why is that mathematically required (not just a convenient engineering choice)?
+
+**Answer:** If A feeds into three branches producing L1(A), L2(A), L3(A) that are then
+summed (or otherwise combined) into the final loss `L = f(L1,L2,L3)`, the multivariate
+chain rule requires `∂L/∂A = Σᵢ (∂L/∂Lᵢ)(∂Lᵢ/∂A)` — you SUM the gradient contributions
+from every path that A influences. This is a direct consequence of the total derivative
+of a multivariable function; it is not an implementation convenience, it is the only
+mathematically correct way to compute ∂L/∂A when A has multiple "downstream consumers."
+This is exactly why PyTorch's `.grad` attribute ACCUMULATES (adds) across multiple
+`.backward()` calls on the same graph, and why forgetting `zero_grad()` produces
+silently-wrong (over-large) gradients rather than an error — the accumulation behavior
+is the correct behavior for the multi-consumer case; it's only wrong when you don't want
+contributions from a previous, unrelated batch to add in.
+
+### D5. What would you check first if a from-scratch backprop implementation trains successfully on a batch size of 1 but diverges (NaN loss) as soon as you switch to batch size 32?
+
+**Answer:** First check whether any gradient computation incorrectly assumes a
+per-sample shape instead of a batched shape — the most common bug is forgetting to sum
+(not average) `db = np.sum(dZ, axis=0)` over the batch dimension, or dividing by the
+wrong `n` (e.g., dividing by 1 instead of 32, or vice versa) in the loss/gradient
+normalization, which would scale gradients by up to 32x and could push weights into an
+unstable/exploding regime that a batch-of-1 run (where the bug's scale factor is 1)
+would never expose. Second, check whether an operation is elementwise where it should
+be batch-aware (or vice versa) — e.g., `np.clip` bounds applied per-batch statistics
+instead of per-sample. Third, verify the loss function's averaging (`/n`) matches the
+gradient's averaging exactly (Lesson 13's `dZ2 = (A2-y)/n` pattern) — a mismatch between
+"loss averaged over batch, but gradient not averaged" is a specific, very common bug
+that manifests exactly as "works at batch=1, explodes at larger batch."
 
 ---
 

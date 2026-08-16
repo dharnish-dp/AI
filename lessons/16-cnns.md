@@ -89,6 +89,35 @@ Learns: "does a vertical edge exist here?" and checks it everywhere.
 This is why CNNs work even with limited data.
 ```
 
+### Deriving the Output Size Formula
+
+The relationship between input size, kernel size, padding, and stride isn't a rule to
+memorize — it falls directly out of counting valid filter placements.
+
+Take an input of width W, padded with P zeros on each side (padded width = W + 2P), a
+kernel of width K, and a stride S. The kernel's leftmost valid position starts at index 0
+of the padded input; each subsequent position shifts by S. The **last** valid position is
+the largest starting index `s` such that the kernel (occupying indices `s` to `s+K-1`)
+still fits inside the padded input, i.e. `s + K - 1 ≤ W + 2P - 1`, i.e. `s ≤ W + 2P - K`.
+Since positions are `s = 0, S, 2S, 3S, ...`, the number of valid positions is:
+
+```
+O = floor((W + 2P - K) / S) + 1
+```
+
+**Check against the code above:** W=32, K=3, P=1, S=1 → floor((32+2-3)/1)+1 = floor(31)+1 = 32.
+Matches `out.shape = (8, 32, 32, 32)` exactly — "same" padding produces an unchanged
+spatial size only because P=1 with K=3, S=1 was chosen precisely to satisfy this formula
+with O=W.
+
+**A second case, no padding, stride 2** (a downsampling conv, common in ResNet's first
+layer): W=32, K=3, P=0, S=2 → floor((32+0-3)/2)+1 = floor(29/2)+1 = floor(14.5)+1 = 14+1 = **15**.
+Note the `floor`: this is not a rounding error to "fix" — when `(W+2P-K)` isn't a multiple
+of S, the last `(W+2P-K) mod S` input pixels on the right/bottom edge are simply never
+touched by any kernel placement. For W=32,K=3,S=2 that's `29 mod 2 = 1` pixel of unused
+padding-side slack per row — harmless here, but the exact mechanism behind the "your
+downsampled feature map is 1 pixel off from what I expected" class of bugs.
+
 ---
 
 ## Pooling — Downsampling
@@ -107,6 +136,123 @@ avg_pool = nn.AvgPool2d(kernel_size=2, stride=2)
 gap = nn.AdaptiveAvgPool2d((1, 1))  # (batch, channels, 1, 1)
 # → flatten to (batch, channels) for classification head
 ```
+
+### Deriving Receptive Field Growth Layer by Layer
+
+The **receptive field (RF)** of a unit is the number of input pixels that can influence it.
+Derive the recurrence by asking: given a unit's RF at layer l-1 (RF_{l-1}), and a new layer
+with kernel size K_l and stride S_l applied on top, how much does RF grow?
+
+A kernel of size K_l at layer l combines K_l adjacent units from layer l-1. Each of those
+K_l units already "sees" RF_{l-1} input pixels, but they're staggered — adjacent units at
+layer l-1 are one *layer l-1 stride* apart in the original input, where the layer l-1
+stride is the **cumulative stride** up to that point, `Ŝ_{l-1} = ∏_{i<l} S_i`. So combining
+K_l adjacent units adds `(K_l - 1) · Ŝ_{l-1}` extra input pixels beyond the first unit's own
+RF_{l-1}:
+
+```
+RF_l = RF_{l-1} + (K_l - 1) · Ŝ_{l-1}          where Ŝ_{l-1} = ∏_{i<l} S_i
+RF_1 = K_1                                       (first layer: RF is just its kernel size)
+```
+
+**Numeric example — 7-layer stack, alternating conv and pooling:**
+
+```
+Layer                    K   S   Ŝ before layer   RF after layer
+1. Conv 3×3, s=1         3   1        1            RF = 3
+2. Conv 3×3, s=1         3   1        1            RF = 3 + (3-1)·1 = 5
+3. MaxPool 2×2, s=2      2   2        1            RF = 5 + (2-1)·1 = 6        Ŝ becomes 2
+4. Conv 3×3, s=1         3   1        2            RF = 6 + (3-1)·2 = 10
+5. Conv 3×3, s=1         3   1        2            RF = 10 + (3-1)·2 = 14
+6. MaxPool 2×2, s=2      2   2        2            RF = 14 + (2-1)·2 = 16      Ŝ becomes 4
+7. Conv 3×3, s=1         3   1        4            RF = 16 + (3-1)·4 = 24
+```
+
+Seven layers, each with a tiny 3×3 or 2×2 footprint, and the network already "sees" a 24×24
+patch — this is precisely why deep stacks of small filters (VGG's whole design philosophy)
+can match the receptive field of a single large filter (e.g. one 24×24 conv) while using
+far fewer parameters: `7` layers of `≤9` weights per filter versus one `24×24=576`-weight
+filter.
+
+### Edge Case — Theoretical Receptive Field vs. Effective Receptive Field
+
+The formula above computes the **theoretical** RF — the full set of input pixels that
+*could* influence a unit through some path. It says nothing about how much each of those
+pixels actually matters. Continue the table above for a ResNet-50-scale network (50 conv
+layers, cumulative stride reaching 32 by the last stage): the theoretical RF exceeds
+**1,000+ pixels** — larger than the 224×224 input image itself, meaning in theory the last
+layer's units see the *entire* image several times over.
+
+In practice, gradient contributions from pixels far from the center decay roughly like a
+Gaussian (each additional layer effectively convolves the influence pattern with another
+kernel-shaped distribution, and repeated convolution of any bounded kernel converges toward
+a Gaussian by a central-limit-theorem-like argument). Luo et al. (2016, "Understanding the
+Effective Receptive Field") measured this directly: for deep stacks, the **effective**
+receptive field — the region contributing non-negligible gradient — grows only as
+`O(√depth)` rather than the theoretical `O(depth)`, and empirically covers only roughly
+**20-30% of the theoretical RF's area** for networks in the ResNet depth range. Concretely:
+a network whose theoretical RF is 1,000×1,000 pixels may have an effective RF closer to
+300×300 — meaning a design that assumes "layer 50 has global context because the math says
+RF > image size" can be wrong by a large margin, and is a common root cause when a very
+deep segmentation network fails to use distant context that theoretical RF "guaranteed" it
+could see. Architectures like dilated/atrous convolutions and non-local/attention blocks
+exist specifically to counteract this Gaussian decay and force genuinely global mixing.
+
+### Deriving Convolution Backpropagation, With a Full Numeric Example
+
+Forward pass (cross-correlation, as frameworks implement "convolution"):
+`Y[i,j] = Σ_{a,b} X[i+a, j+b]·K[a,b]`. To backprop, we need `∂L/∂K` and `∂L/∂X` given the
+upstream gradient `dY = ∂L/∂Y`.
+
+**Gradient w.r.t. the kernel.** Since each `K[a,b]` is reused at every output position,
+apply the multivariable chain rule by summing its contribution across all positions where
+it was used:
+```
+∂L/∂K[a,b] = Σ_{i,j} dY[i,j] · ∂Y[i,j]/∂K[a,b] = Σ_{i,j} dY[i,j] · X[i+a, j+b]
+```
+This is itself a cross-correlation: `dK = correlate(X, dY)`.
+
+**Gradient w.r.t. the input.** `X[m,n]` affects `Y[i,j]` whenever `m=i+a, n=j+b` for some
+valid `(a,b)` in the kernel, i.e. `∂Y[i,j]/∂X[m,n] = K[m-i, n-j]` when `m-i, n-j ∈ [0, K-1]`:
+```
+∂L/∂X[m,n] = Σ_{i,j} dY[i,j] · K[m-i, n-j]
+```
+
+**Hand-computed example.** X (3×3), K (2×2), no padding, stride 1 → Y is 2×2:
+```
+X = [[1,2,0],       K = [[1, 0],
+     [0,1,3],            [0,-1]]
+     [2,0,1]]
+```
+Forward: `Y[0,0]=1·1+2·0+0·0+1·(-1)=0`, `Y[0,1]=2·1+0·0+1·0+3·(-1)=-1`,
+`Y[1,0]=0·1+1·0+2·0+0·(-1)=0`, `Y[1,1]=1·1+3·0+0·0+1·(-1)=0` → `Y=[[0,-1],[0,0]]`.
+
+Take upstream gradient `dY = [[1,2],[3,4]]` (illustrative — this is whatever the next layer
+sends back). Applying `∂L/∂K[a,b] = Σ dY[i,j]·X[i+a,j+b]`:
+```
+dK[0,0] = dY00·X00+dY01·X01+dY10·X10+dY11·X11 = 1·1+2·2+3·0+4·1 =  9
+dK[0,1] = dY00·X01+dY01·X02+dY10·X11+dY11·X12 = 1·2+2·0+3·1+4·3 = 17
+dK[1,0] = dY00·X10+dY01·X11+dY10·X20+dY11·X21 = 1·0+2·1+3·2+4·0 =  8
+dK[1,1] = dY00·X11+dY01·X12+dY10·X21+dY11·X22 = 1·1+2·3+3·0+4·1 = 11
+dK = [[9,17],[8,11]]
+```
+And applying `∂L/∂X[m,n] = Σ dY[i,j]·K[m-i,n-j]` for every input position (e.g. for
+`X[1,1]`: valid `(i,j)` are `(1,1),(1,0),(0,1),(0,0)` giving
+`4·K[0,0] + 3·K[0,1] + 2·K[1,0] + 1·K[1,1] = 4·1+3·0+2·0+1·(-1) = 3`; repeating for all 9
+positions):
+```
+dX = [[ 1,  2,  0],
+      [ 3,  3, -2],
+      [ 0, -3, -4]]
+```
+Notice `dK` and `dX` are both themselves computed by a **convolution-shaped operation** —
+`dK` is a correlation of the input with the output gradient, and `dX` is a "full"
+correlation of the output gradient with the kernel. This is *why* conv layers are cheap to
+backprop through in a framework: the backward pass reuses the same sliding-window machinery
+as the forward pass, just with different operands — but it is also exactly the part that is
+easiest to get subtly wrong (off-by-one in padding, wrong axis for "full" vs "valid"
+correlation) when implementing a conv layer from scratch, which is why this derivation is a
+recurring interview question.
 
 ---
 
@@ -290,6 +436,13 @@ ConvNeXt (2022)     — CNN redesigned with ViT design choices. Matches ViT.
 - Always use BatchNorm2d after Conv2d in modern CNNs
 - Transfer learning: start from ImageNet pretrained weights for custom tasks
 - For new image problems: always try ResNet50 or EfficientNetB0 first
+- Output size follows `O = floor((W+2P-K)/S)+1` directly from counting valid kernel
+  placements — the `floor` means non-divisible configurations silently drop edge pixels
+- Receptive field grows as `RF_l = RF_{l-1} + (K_l-1)·Ŝ_{l-1}`, compounding with cumulative
+  stride — but the *effective* RF (non-negligible gradient contribution) grows only as
+  `O(√depth)`, often only 20-30% of the theoretical RF's area
+- Conv backprop (`dK`, `dX`) is itself expressible as correlation/convolution operations —
+  the same sliding-window machinery running in reverse
 
 ---
 
@@ -331,6 +484,146 @@ backprop. The direct path provides an unobstructed gradient highway to early lay
 no matter how many non-linear operations are between output and early layers, there's
 always a direct path. This solved the vanishing gradient problem for very deep networks
 (100+ layers), which previously degraded in performance as depth increased.
+
+---
+
+## Failure Modes & Production War Stories
+
+- **Off-by-one feature map size from mismatched stride/padding assumptions.** A team ported
+  a detection model's backbone from TensorFlow (`padding='same'`, which pads asymmetrically
+  when needed) to PyTorch (`padding=1`, always symmetric). For a stride-2, kernel-3 layer on
+  a 65×65 input, TF's `same` padding produces a 33×33 output while PyTorch's symmetric
+  `padding=1` produces `floor((65+2-3)/2)+1 = floor(64/2)+1 = 33` — matching here, but at
+  **64×64** input the two diverge: TF gives 32×32, PyTorch's formula gives
+  `floor((64+2-3)/2)+1 = floor(63/2)+1 = 31+1 = 32` — actually matching too, but at odd
+  input sizes upstream (69×69) TF's asymmetric right/bottom-only padding gives 35×35 while
+  symmetric padding gives 34×34, breaking a skip-connection `add()` that assumed identical
+  shapes. Diagnosed via a shape-mismatch `RuntimeError` at the first residual add. Fix:
+  either force even input dimensions throughout, or explicitly compute both frameworks'
+  padding with the formula above and insert an explicit `F.pad` to match.
+
+- **Global average pooling masking a dead-filter problem.** A CNN's validation accuracy
+  plateaued at 71% (expected ~85% for the dataset). Inspecting `AdaptiveAvgPool2d` outputs
+  showed 38 of 128 channels (30%) in the last conv block had output ≈ 0 for every image in
+  a 500-image sample — dead ReLU units whose pre-activations had drifted permanently
+  negative. Global average pooling silently averages these zeros in with the live channels,
+  so the classifier head never got a strong signal that a third of its input capacity was
+  inert. Diagnosed by histogramming per-channel activation means across a validation batch.
+  Fix: lower the learning rate on that block (dead ReLUs are usually caused by a large
+  negative pre-activation bias that a high learning rate pushed past the point of no
+  return) and switch to LeakyReLU (slope 0.01) so a negative pre-activation still carries a
+  small gradient back.
+
+- **Receptive field smaller than object size causing systematic misses.** A defect-detection
+  model missed large scratches (spanning ~180 px in a 512×512 image) while correctly
+  catching small ones (~20 px). The backbone (5 conv+pool stages, each stride 2, 3×3 kernels)
+  had a theoretical RF of only `~90 px` by the final feature map (compute via the recurrence
+  above: RF grows roughly `3 + 2·2 + 2·4 + 2·8 + 2·16 ≈ 63-90` depending on exact kernel
+  placement) — smaller than the defects it needed to see whole. No single unit's receptive
+  field covered the entire scratch, so the network could only ever respond to fragments.
+  Diagnosed by computing the theoretical RF formula for the exact architecture and comparing
+  against the defect size distribution in the labeled data. Fix: added two more stride-2
+  stages (RF roughly doubles per stage once cumulative stride is large), which pushed RF
+  past 300 px and closed most of the gap.
+
+- **BatchNorm2d statistics corrupted by a resolution change between train and deployment.**
+  A model trained at 224×224 was deployed to run on 512×512 images "for better detail,"
+  without retraining. Accuracy dropped from 89% to 64%. Root cause: BatchNorm's running
+  statistics were computed over the *activation distribution* at 224×224; at 512×512 the
+  conv layers still slide correctly (convolutions are resolution-agnostic), but pooling
+  ratios and the receptive-field-to-object-size ratio change, shifting the activation
+  distribution enough that the frozen running mean/variance no longer matched. Diagnosed by
+  comparing per-layer activation histograms at both resolutions — mean activations at the
+  final block had shifted by >2 standard deviations relative to the frozen BatchNorm
+  statistics. Fix: fine-tune (or at minimum recompute BatchNorm running stats by running a
+  few hundred forward passes in train mode) at the deployment resolution before shipping.
+
+- **Transfer learning with a frozen backbone underfitting on a domain-shifted dataset.** A
+  medical-imaging classifier froze an ImageNet-pretrained ResNet50 backbone (per the "small
+  dataset → freeze" rule of thumb) and trained only the head on 800 X-ray images, reaching
+  just 68% accuracy versus a 92% published benchmark. Root cause: ImageNet's early-layer
+  filters (edge/color/texture detectors tuned for natural RGB photos) don't transfer well to
+  single-channel grayscale X-rays with very different intensity statistics — the "low-level
+  features are universal" assumption (Q3 in this lesson) breaks down when the input
+  modality itself differs, not just the object categories. Diagnosed by visualizing first-
+  layer filter activations on X-ray inputs — many filters that fire strongly on natural
+  images produced near-flat responses. Fix: unfroze and fine-tuned the last two residual
+  blocks (not just the head) at a low learning rate (1e-5), which raised accuracy to 88%.
+
+---
+
+## Interview-Level Drills
+
+### D1. Derive the formula for a conv layer's output spatial size, and compute the output size for a 224×224 input with a 7×7 kernel, stride 2, padding 3 (ResNet's stem layer).
+
+**Answer:** The kernel's last valid starting position on a padded input of size `W+2P` must
+satisfy `s + K - 1 ≤ W+2P-1`, i.e. `s ≤ W+2P-K`; since positions step by S, the count is
+`O = floor((W+2P-K)/S) + 1`. Plugging in W=224, K=7, P=3, S=2:
+`floor((224+6-7)/2)+1 = floor(223/2)+1 = floor(111.5)+1 = 111+1 = 112`. So ResNet's 7×7
+stem conv turns a 224×224 image into 112×112 feature maps — a stride-2 halving, exactly as
+intended by the architecture's design.
+
+### D2. Derive why receptive field grows additively with `(K_l - 1)·Ŝ_{l-1}` rather than multiplicatively with kernel size.
+
+**Answer:** A layer-l unit is a function of K_l adjacent layer-(l-1) units. Each of those
+already has receptive field RF_{l-1}, but adjacent layer-(l-1) units are offset from each
+other by one *cumulative input stride* Ŝ_{l-1} (the product of all strides so far), not by
+one input pixel. Combining K_l such units, staggered by Ŝ_{l-1} each, extends the receptive
+field by `(K_l - 1)` extra "stride steps" beyond the first unit's own RF_{l-1} — hence
+additive in `(K_l-1)·Ŝ_{l-1}`, not multiplicative in K_l. The multiplicative-looking growth
+people associate with deep CNNs actually comes from Ŝ_{l-1} itself, which *is*
+multiplicative (product of strides) — so RF growth is additive per layer but the additive
+term itself grows geometrically as pooling/stride layers accumulate.
+
+### D3. Why can a 50-layer network's theoretical receptive field exceed the image size while the network still fails to use distant context effectively?
+
+**Answer:** Theoretical RF counts every input pixel with *any* path of nonzero-weight
+influence to a unit — it says nothing about magnitude. Because each layer's contribution
+pattern resembles convolving with another bounded kernel, and repeated convolution of
+bounded kernels converges toward a Gaussian, the actual gradient/influence contributed by a
+pixel decays roughly like a Gaussian centered on the unit, dropping off well before the
+theoretical boundary is reached. Empirically (Luo et al. 2016) the effective RF (region
+contributing non-negligible signal) grows as `O(√depth)` while theoretical RF grows
+`O(depth)`, and effective RF area is commonly only 20-30% of theoretical RF area for
+networks in the ResNet depth range — so "RF > image size" is a necessary but not sufficient
+condition for the network to actually use full-image context.
+
+### D4. Derive `∂L/∂K` for a convolution layer, and explain in one sentence why it takes the same functional form as the forward pass.
+
+**Answer:** `Y[i,j] = Σ_{a,b} X[i+a,j+b]K[a,b]`, so `∂Y[i,j]/∂K[a,b] = X[i+a,j+b]`, and by
+the chain rule summing over every output position that used `K[a,b]`:
+`∂L/∂K[a,b] = Σ_{i,j} dY[i,j]·X[i+a,j+b]`. This has the same form as a correlation because
+each weight is reused (tied) across every spatial position — the gradient of a tied weight
+is always the sum of its per-use local gradients, and here "per-use local gradient" is
+literally the input patch it multiplied, which is exactly what a correlation computes.
+
+### D5. Your team wants to run inference at 4× the training resolution "for more detail." What's the first thing you check before shipping?
+
+**Answer:** Whether any layer's behavior depends on absolute resolution rather than being
+resolution-agnostic. Convolution and pooling with fixed kernel sizes are resolution-agnostic
+in the sense that they still run, but the *receptive-field-to-object-size ratio* changes
+(the same 3×3 kernel now covers a proportionally smaller fraction of a 4×-larger image),
+and BatchNorm's frozen running statistics reflect the activation distribution at the
+original training resolution — both can silently degrade accuracy without throwing an
+error. The first check: run a forward pass in train mode at the new resolution on a
+validation batch and compare per-layer activation histograms (especially at the last block)
+against the training-resolution histograms; a shift of more than ~1-2 standard deviations
+in mean activation at any BatchNorm layer is a strong signal that a resolution change needs
+at least a BatchNorm-statistics recalibration, if not fine-tuning.
+
+### D6. A frozen-backbone transfer-learning model underperforms its published benchmark by 20+ points on a new domain. What do you check before concluding "transfer learning doesn't work here"?
+
+**Answer:** First check whether the input modality itself (not just the object categories)
+differs from ImageNet's natural RGB photos — grayscale medical/satellite/sensor data often
+has very different low-level statistics (intensity distributions, texture scale, channel
+count) that ImageNet's early filters were never tuned for, which breaks the "low-level
+features are universal" assumption the freeze-backbone strategy depends on. Concretely:
+visualize first-layer filter activations on a handful of target-domain images — if most
+filters produce near-flat, low-variance responses (compare their activation std to their
+response on natural images), the frozen features simply aren't engaging with this input
+distribution. The fix is almost always to unfreeze and fine-tune at least the last one or
+two blocks (not just the classifier head) at a low learning rate, rather than declaring
+transfer learning a dead end.
 
 ---
 

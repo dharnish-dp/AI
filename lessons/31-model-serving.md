@@ -345,6 +345,103 @@ torch.onnx.export(model, sample_input, "model.onnx")
 
 ---
 
+## The Math of Batching: Deriving p99 Latency from a Queueing Model
+
+The `BatchProcessor` above trades latency for throughput. To size `max_batch` and `max_wait`
+correctly you need to derive what they cost in tail latency, not just eyeball it.
+
+### Per-Request Latency Components
+
+A request's total latency has three additive parts:
+
+```
+T_total = T_queue_wait + T_batch_inference + T_network_overhead
+```
+
+`T_queue_wait` is the time a request waits for the batch window to close (0 to `max_wait`,
+plus wait if a batch is already full/processing). `T_batch_inference` is the GPU/CPU time to
+run one forward pass over the assembled batch — for many models this is *sublinear* in batch
+size up to a hardware-saturation point, because the batch executes as one matrix multiply
+instead of `B` sequential ones.
+
+### Deriving Expected Queue Wait Time
+
+Assume requests arrive as a Poisson process with rate `λ` requests/sec, and the batcher fires
+either when `max_batch` requests have accumulated or `max_wait` seconds have elapsed, whichever
+comes first. For the common case where traffic is light enough that the timer (not batch size)
+usually triggers the flush, a request arriving uniformly at a random point within the current
+batch window waits, on average:
+
+```
+E[T_queue_wait] = max_wait / 2
+```
+
+This comes directly from the uniform distribution: if a window has fixed length `W = max_wait`
+and a request's arrival time within the window is uniform on `[0, W]`, its wait until the
+window closes is `W - arrival_time`, and `E[W - U(0,W)] = W - W/2 = W/2`.
+
+When traffic is heavy enough that `max_batch` requests arrive before `max_wait` elapses, the
+window length shrinks to `max_batch / λ` (time to accumulate a full batch at rate λ), so:
+
+```
+E[T_queue_wait] = min(max_wait, max_batch / λ) / 2
+```
+
+### Worked Example 1 — Light Traffic
+
+`max_wait = 0.05s` (50ms), `max_batch = 32`, arrival rate `λ = 100 req/s`.
+
+```
+Time to fill a batch at this rate = max_batch / λ = 32 / 100 = 0.32s
+
+Since 0.32s > max_wait (0.05s), the timer triggers first → window length = 0.05s
+E[T_queue_wait] = 0.05 / 2 = 0.025s = 25ms
+```
+
+Batch inference time for this model at batch size ≤32 (measured/assumed): `T_batch_inference
+= 8ms` (roughly constant — GPU has spare capacity at this batch size). So:
+
+```
+E[T_total] ≈ 25ms (queue) + 8ms (inference) + 2ms (network/serialization) = 35ms
+```
+
+The **p99** is not `E[T_total]` — queue wait is itself approximately uniform on `[0, 50ms]` in
+this regime, so its own 99th percentile is close to `0.99 × 50ms = 49.5ms` (not 25ms — the mean
+and the tail of a uniform distribution differ sharply). So:
+
+```
+p99_total ≈ 49.5ms (queue, near-worst-case) + 8ms (inference) + 2ms (network) ≈ 59.5ms
+```
+
+This is why a system with a 25ms *average* queuing delay can still show a p99 close to 60ms —
+the batching window's own worst case dominates the tail, not the average case.
+
+### Worked Example 2 — Heavy Traffic (Harder Case)
+
+Same batcher, but load spikes to `λ = 2000 req/s` (e.g., a traffic surge).
+
+```
+Time to fill a batch at this rate = max_batch / λ = 32 / 2000 = 0.016s = 16ms
+
+Since 16ms < max_wait (50ms), the batch fills up first → window length = 16ms
+E[T_queue_wait] = 16ms / 2 = 8ms
+p99 queue wait ≈ 0.99 × 16ms ≈ 15.84ms
+```
+
+But now batch inference itself may be running back-to-back with no idle GPU time — at
+`λ = 2000 req/s` and 32 requests/batch, batches are being produced every 16ms, so the GPU has
+only 16ms to finish each 32-batch forward pass before the next one queues behind it. If
+`T_batch_inference = 20ms` (bigger batch than the light-traffic case took longer, say due to a
+larger effective batch from burst accumulation, or simply GPU contention from other tenants),
+inference is now the bottleneck: batches arrive every 16ms but take 20ms to process, so a
+backlog builds at `20 - 16 = 4ms per batch`. After `k` batches, the extra queuing delay is
+`4ms × k`, which is unbounded — this is classic M/M/1 queue instability (`utilization ρ = 20/16
+= 1.25 > 1`). **The fix is not tuning `max_wait` — it's autoscaling GPU replicas or reducing
+`max_batch` so `T_batch_inference` stays under the batch-arrival interval**, i.e. keep
+`ρ = T_batch_inference / (max_batch / λ) < 1`.
+
+---
+
 ## Summary
 
 - FastAPI: wrap any model in a production-ready API with validation, health checks, batching
@@ -353,6 +450,128 @@ torch.onnx.export(model, sample_input, "model.onnx")
 - Batching: process multiple requests together → GPU utilization → higher throughput
 - Quantization: int8 models are 4× smaller and 2-3× faster on CPU
 - Always add a /health endpoint — load balancers need it for zero-downtime deployment
+- Batching queue utilization `ρ = T_batch_inference / (max_batch / λ)` must stay below 1, or
+  queuing delay grows unboundedly under load — tuning `max_wait` alone can't fix `ρ ≥ 1`
+
+---
+
+## Failure Modes & Production War Stories
+
+- **A model rollback silently broke the serving contract.** A new model version added an
+  extra output field (`confidence_score`) that the client SDK's response parser required as
+  non-null. When the previous model version was rolled back after a regression, the field
+  disappeared from responses, and 100% of client SDK calls started throwing a deserialization
+  error rather than falling back gracefully — a 4-minute full outage. Diagnosis: error logs
+  showed a spike in `KeyError: confidence_score` exactly at the rollback timestamp, correlated
+  via deploy-event tags in the monitoring dashboard. Fix: version the API response schema
+  explicitly (`model_version` field was already present — should have gated field presence on
+  it) and require new fields to be additive/optional for at least one deprecation cycle before
+  a rollback can be assumed safe.
+- **p99 latency tripled after "harmless" batching tuning.** An engineer raised `max_batch` from
+  32 to 128 to improve throughput, reasoning "bigger batches = fewer round trips." Using the
+  utilization formula, `T_batch_inference` for a batch of 128 was 55ms (not linear — it exceeded
+  the GPU's fast-path threshold), while the batch-fill interval at λ=2000req/s and batch=128 is
+  `128/2000 = 64ms`. That's `ρ = 55/64 ≈ 0.86` — seemingly fine — but real traffic is bursty, not
+  perfectly Poisson, so during bursts `ρ` regularly exceeded 1 for several seconds and cascaded
+  into growing queue depth. Diagnosis: p50 stayed roughly flat (~40ms) while p99 rose from 60ms
+  to 210ms — a classic queueing-instability signature (median steady, tail explodes) rather than
+  a uniform slowdown. Fix: reverted `max_batch` and added autoscaling triggered on queue depth,
+  not just CPU/GPU utilization, which doesn't capture bursty arrival patterns.
+- **Thread-unsafe global state under concurrent load.** A `preprocessor.transform()` call
+  mutated a shared `LabelEncoder`'s internal cache dict as a side effect of handling
+  unseen categories. Under 100 concurrent requests with `uvicorn --workers 1` (single process,
+  async event loop, but the preprocessing call was CPU-bound and not truly parallel-safe against
+  interleaved async tasks touching the same object), two requests could interleave mid-mutation
+  and corrupt the encoder state, producing wrong predictions for ~0.3% of requests under load —
+  invisible in single-request testing. Diagnosis: reproduced only under a load test
+  (`ab -c 100 -n 5000`), never under manual curl testing; found by comparing predictions for the
+  identical input sent twice back to back and seeing different outputs. Fix: switched to
+  `--workers 4` (process isolation, no shared mutable state across requests) and made the
+  preprocessor's transform stateless per call.
+- **Cold-start GPU load added 40 seconds to the first request after every autoscale event.**
+  Autoscaling added a new pod on CPU-utilization triggers, but the model (a 1.3GB checkpoint)
+  loaded from cold storage over a network filesystem at ~35MB/s, taking ~37 seconds before the
+  `/health` endpoint could return healthy — during which the load balancer had *already* started
+  routing 1/N of traffic to the new, not-yet-ready pod because the readiness probe was
+  misconfigured to check TCP connectivity rather than the model-loaded flag. Diagnosis: error
+  rate spiked briefly after every scale-up event, correlated with pod-creation timestamps in
+  Kubernetes events. Fix: readiness probe checks `/health` (which returns 503 until
+  `model is not None`), and the model artifact was moved to a faster local cache with
+  pre-warming baked into the container image where feasible.
+- **Quantized model passed offline eval but silently degraded a rare input class in production.**
+  INT8 dynamic quantization gave a 3x CPU speedup and the aggregate accuracy on the held-out test
+  set dropped by only 0.2 points (acceptable), but accuracy on one rare input class (0.4% of
+  traffic — high-value edge cases like unusually large loan amounts) dropped by 11 points because
+  quantization compresses the dynamic range and that class's feature values sat near a boundary
+  that got rounded differently. Diagnosis: aggregate metrics looked fine; the regression was only
+  caught because monitoring sliced accuracy by a business-relevant segment, not just overall.
+  Fix: quantization-aware training or per-segment validation before shipping any quantized model,
+  not just an aggregate accuracy check.
+
+---
+
+## Interview-Level Drills
+
+### Q5. Derive the condition under which a batching server's queue depth grows without bound, and explain what metric you'd alert on.
+
+**Answer:** Model the batcher as a single queue with batch-arrival interval
+`I = max_batch / λ` (time to accumulate one full batch at arrival rate λ) and service time
+`T_batch_inference` (time to run one forward pass over a full batch). Define utilization
+`ρ = T_batch_inference / I`. If `ρ < 1`, the server clears each batch faster than the next one
+fills, so the queue reaches a steady state. If `ρ ≥ 1`, each batch takes longer to process than
+the time available before the next batch is ready, so a backlog accumulates by
+`(T_batch_inference - I)` per batch cycle — unboundedly, since nothing removes the accumulated
+backlog. This is exactly `M/M/1` instability (`ρ ≥ 1` ⟺ arrival rate ≥ service rate). The metric
+to alert on is **queue depth over time** (is it trending up across successive windows, not just
+its instantaneous value) or, more directly, `ρ` itself computed from measured batch-service time
+and arrival rate — p99 latency alone lags this signal because it only shows the *symptom* after
+backlog has already built up.
+
+---
+
+### Q6. Why does adding more `uvicorn` workers fix a thread-safety bug but not a GPU memory bug?
+
+**Answer:** `--workers N` spawns N separate OS processes, each with its own Python interpreter
+and its own memory space — so a bug caused by two async tasks mutating the *same* Python object
+in one process (e.g., a shared `LabelEncoder` cache) disappears because each worker has an
+independent copy of that object; there's no shared state to race on. But if each worker also
+loads its own full copy of the model onto the GPU, and the GPU has, say, 16GB VRAM with a 4GB
+model, going from 1 worker to 4 workers requires 16GB just for model weights, leaving no headroom
+for activation memory during inference — you get `CUDA out of memory` under load that didn't
+appear with 1 worker. Multiplying workers multiplies GPU memory footprint linearly; it does not
+multiply available VRAM. The fix for GPU-bound serving is usually a single process with internal
+batching/concurrency (as in TorchServe or Triton), not `--workers N`.
+
+---
+
+### Q7. Your service has p50=45ms and p99=900ms. What's the first thing you check, and why is looking at the average misleading here?
+
+**Answer:** The average would be pulled toward the p50 by the sheer volume of fast requests
+(if 99% of requests are ~45ms and 1% are ~900ms, the mean is only
+`0.99×45 + 0.01×900 ≈ 53.55ms` — barely different from p50, masking the tail entirely). The
+first thing to check is whether the slow 1% correlates with something structural: (1) a specific
+input shape/size (e.g., unusually long text sequences hitting a tokenizer's quadratic-time path),
+(2) cold starts after autoscaling events, (3) garbage collection pauses (check GC logs — a
+200-400ms GC pause is common in JVM-based servers and shows up exactly as p99 spikes with normal
+p50), or (4) lock contention / queueing effects that only manifest under bursty concurrent load
+(see the batching queue instability above). The diagnostic move is bucketing latency by request
+metadata (input size, time-of-day, endpoint) rather than staring at the aggregate distribution.
+
+---
+
+### Q8. You need to decide between horizontal autoscaling (more pods) and increasing `max_batch` to handle 3x more traffic. What's the deciding factor?
+
+**Answer:** Compute `ρ = T_batch_inference(B) / (B / λ)` for the target batch size B and new
+arrival rate λ. If `T_batch_inference` scales sublinearly with B (true up to the point where the
+accelerator saturates — batching 2x the requests often costs much less than 2x the compute time
+because of parallelism), increasing `max_batch` can keep `ρ < 1` at higher λ for free — better
+throughput per accelerator with roughly the same latency budget. But if the accelerator is
+*already* near saturation at the current batch size (`T_batch_inference` starts scaling closer
+to linearly with B), increasing `max_batch` further just shifts where the bottleneck sits without
+resolving it — you need more accelerators (horizontal scaling) instead. The deciding factor is
+whether you're on the sublinear or linear part of the batch-size-vs-latency curve for your
+specific model and hardware, which you determine empirically by benchmarking inference time at a
+few batch sizes before choosing.
 
 ---
 

@@ -109,6 +109,104 @@ def psi(ref_pct, cur_pct):
 print(f"PSI: {psi([0.5, 0.5], [0.3, 0.7]):.3f}")   # 0.169 — matches by hand
 ```
 
+### Deriving KL Divergence as a Drift Score, and Why PSI Is Its Symmetrized Cousin
+
+KL divergence measures how much information is lost approximating distribution `P` (training/
+reference) with distribution `Q` (current). For discrete bucketed distributions:
+
+```
+KL(P || Q) = Σ P(i) · ln(P(i) / Q(i))
+```
+
+**Derivation of where this comes from:** if the "true" distribution is `P` but you encode data
+using an optimal code for `Q`, you spend `-ln Q(i)` nats to encode an event of true probability
+`P(i)`. The *expected* number of extra nats spent versus the optimal `-ln P(i)` code is:
+
+```
+KL(P||Q) = E_P[-ln Q(i)] - E_P[-ln P(i)] = Σ P(i) [ln P(i) - ln Q(i)] = Σ P(i) ln(P(i)/Q(i))
+```
+
+This is always ≥ 0 (Gibbs' inequality — equality only when P = Q everywhere), which is why it
+qualifies as a divergence, but it is **not symmetric**: `KL(P||Q) ≠ KL(Q||P)`. PSI is exactly
+the *symmetrized* version: `PSI = KL(P||Q) + KL(Q||P) = Σ (Q(i)-P(i))·ln(Q(i)/P(i))`, using `ref`
+in place of P and `cur` in place of Q — matching the PSI formula already used above. This is why
+PSI behaves symmetrically (drifting from A to B scores the same as B to A) while raw KL divergence
+does not.
+
+**Worked example — reusing the 2-bucket case, computing KL both directions:**
+
+```
+ref (P) = [0.50, 0.50],  cur (Q) = [0.30, 0.70]
+
+KL(P||Q) = 0.50·ln(0.50/0.30) + 0.50·ln(0.50/0.70)
+         = 0.50·ln(1.6667)    + 0.50·ln(0.7143)
+         = 0.50×0.5108        + 0.50×(-0.3365)
+         = 0.2554 - 0.1682 = 0.0872
+
+KL(Q||P) = 0.30·ln(0.30/0.50) + 0.70·ln(0.70/0.50)
+         = 0.30×(-0.5108)     + 0.70×0.3365
+         = -0.1532 + 0.2355 = 0.0822
+
+PSI = KL(P||Q) + KL(Q||P) = 0.0872 + 0.0822 = 0.1694 ≈ 0.169  ✓ matches PSI computed above
+```
+
+The tiny discrepancy from 0.169 vs 0.1694 is rounding in the intermediate ln values — confirms
+the identity `PSI = KL(P||Q) + KL(Q||P)` by direct hand computation.
+
+### Harder Worked Example — 4 Buckets, Real Feature Drift
+
+A `credit_score` feature is bucketed into 4 ranges. Compare training-time proportions to this
+month's:
+
+```
+Bucket        ref% (P)   cur% (Q)
+300-579          0.10       0.22
+580-669          0.25       0.30
+670-739          0.35       0.28
+740-850          0.30       0.20
+
+Check: ref sums to 0.10+0.25+0.35+0.30 = 1.00 ✓   cur sums to 0.22+0.30+0.28+0.20 = 1.00 ✓
+```
+
+**Step 1 — PSI, term by term:**
+
+```
+Bucket     (Q-P)      ln(Q/P)                  term = (Q-P)·ln(Q/P)
+300-579    0.12       ln(0.22/0.10)=ln(2.20)=0.7885     0.12 × 0.7885 = 0.09462
+580-669    0.05       ln(0.30/0.25)=ln(1.20)=0.1823     0.05 × 0.1823 = 0.00912
+670-739   -0.07       ln(0.28/0.35)=ln(0.80)=-0.2231   -0.07 × -0.2231 = 0.01562
+740-850   -0.10       ln(0.20/0.30)=ln(0.6667)=-0.4055 -0.10 × -0.4055 = 0.04055
+
+PSI = 0.09462 + 0.00912 + 0.01562 + 0.04055 = 0.15991 ≈ 0.160
+```
+
+**Interpretation:** PSI = 0.160 falls in the 0.10–0.25 "moderate shift" band — worth
+investigating (likely a real macroeconomic shift in applicant credit scores) but not yet the
+0.25+ "major shift" tier that would justify an emergency retrain.
+
+**Step 2 — KL(P||Q) for the same buckets, to see the asymmetry in a 4-bucket case:**
+
+```
+KL(P||Q) = Σ P(i)·ln(P(i)/Q(i))
+= 0.10·ln(0.10/0.22) + 0.25·ln(0.25/0.30) + 0.35·ln(0.35/0.28) + 0.30·ln(0.30/0.20)
+= 0.10·ln(0.4545)    + 0.25·ln(0.8333)    + 0.35·ln(1.25)      + 0.30·ln(1.50)
+= 0.10×(-0.7885)     + 0.25×(-0.1823)     + 0.35×0.2231        + 0.30×0.4055
+= -0.07885 - 0.04558 + 0.07809 + 0.12164
+= 0.0753
+
+KL(Q||P) = Σ Q(i)·ln(Q(i)/P(i))
+= 0.22×0.7885 + 0.30×0.1823 + 0.28×(-0.2231) + 0.20×(-0.4055)
+= 0.17347 + 0.05469 - 0.06247 - 0.08110
+= 0.0846
+
+Check: KL(P||Q) + KL(Q||P) = 0.0753 + 0.0846 = 0.1599 ≈ 0.160 = PSI computed above ✓
+```
+
+The identity holds again. Note `KL(Q||P) > KL(P||Q)` here — treating the *current* month's
+distribution as ground truth and asking "how surprised would I be if I expected the reference
+distribution" costs slightly more nats than the reverse, meaning the current distribution has
+concentrated more probability mass in a bucket (300-579) that was rare under training.
+
 ```python
 from scipy import stats
 import numpy as np
@@ -378,6 +476,121 @@ def run_daily_monitoring():
 - KS test: statistical test for whether two distributions are the same (p < 0.05 → drift)
 - Evidently: generates automated HTML reports for drift and performance
 - Alert early and often — better to have false positives than to miss degradation
+- PSI is the symmetrized form of KL divergence: `PSI = KL(P||Q) + KL(Q||P)` — verified by hand
+  on both a 2-bucket and a 4-bucket example; KL alone is directional and not interchangeable with PSI
+
+---
+
+## Failure Modes & Production War Stories
+
+- **Dashboards missed a slow feature drift because they only alerted on daily deltas.** A
+  `credit_score` feature's PSI crept from 0.03 to 0.24 over 9 months — roughly 0.024/month — but
+  the monitoring job only compared "today vs yesterday," and day-over-day PSI never exceeded the
+  0.10 threshold (each day's shift was ~0.0008). Diagnosis: only surfaced when quarterly model
+  performance review showed AUC had dropped from 0.89 to 0.81, and someone finally plotted PSI
+  against the *original* training-time reference distribution rather than a rolling
+  yesterday-vs-today comparison. Fix: always compute drift against a fixed, versioned reference
+  distribution (the training distribution), never a rolling window — rolling comparisons are
+  blind to slow monotonic drift because each individual step is small even as the cumulative
+  shift is large.
+- **A schema change silently zeroed out drift detection for 6 weeks.** An upstream ETL job
+  changed a feature from `float64` to a `string` categorical encoding of the same values (e.g.,
+  `"1250.0"` instead of `1250.0`). `select_dtypes(include='number')` in `DataDriftDetector`
+  silently excluded the column from all numeric drift checks — no error, no warning, just fewer
+  monitored features. Diagnosis: an unrelated audit of "features monitored vs features in the
+  model" found the count had dropped from 20 to 19 with no corresponding alert or commit.
+  Fix: assert the monitored feature *set* matches the model's expected feature set on every run
+  (fail loudly if a feature disappears from monitoring, don't just skip it), and alert on schema
+  changes (dtype mismatches) as a first-class event, separate from drift.
+- **Sampled logging at 1% missed a drift that only affected a rare-but-critical segment.**
+  Prediction logging sampled 1% of the 10,000 req/s firehose uniformly at random for drift
+  analysis. A drift in a segment representing 0.3% of total traffic (large commercial loan
+  applications) meant the expected sampled count was `10,000 × 0.01 × 0.003 = 0.3` requests/sec
+  — effectively too few labeled examples per day (~26,000/day × 0.003 ≈ 78/day) to detect drift
+  in that segment with any statistical power, even though that segment drove a disproportionate
+  share of downstream financial risk. Diagnosis: a business complaint about specific large-loan
+  mispredictions preceded any monitoring alert by 3 weeks. Fix: stratified sampling that
+  oversamples rare-but-high-value segments rather than uniform sampling, so segment-level drift
+  gets enough samples to be statistically detectable.
+- **Ground-truth label delay created a monitoring blind spot that exactly matched the attack
+  window.** For a fraud model, ground truth (confirmed fraud/not-fraud) arrived 30-45 days after
+  a transaction due to chargeback dispute windows. Fraudsters shifted tactics in a way that
+  looked like a subtle data drift (new device fingerprints, new geographic patterns) 10 days
+  before performance monitoring could show any accuracy drop — because performance metrics were
+  necessarily lagging by the label delay. Diagnosis: input-feature drift alerts (PSI on device/
+  geo features) fired 10 days before the ground-truth-based performance dashboard showed
+  anything, and only postmortem analysis connected the two. Fix: treat data-drift alerts as a
+  leading indicator that should trigger heightened scrutiny (manual review, tighter thresholds)
+  *before* waiting for lagging ground-truth performance metrics to confirm the problem.
+- **Alert fatigue from an untuned threshold caused a real degradation to be ignored.** The
+  Slack alert channel fired on every PSI > 0.10 for any of 40 monitored features, producing
+  ~15 alerts/day, most for benign features with naturally noisy small-sample distributions
+  (weekday-of-transaction, hour-of-day). The team muted the channel after two weeks. When AUC
+  actually dropped 6 points due to a real drift, the alert was one of the muted 15/day and went
+  unnoticed for 11 days. Diagnosis: postmortem found the relevant alert *had* fired, correctly,
+  on day 1 of the drift — it was a process failure, not a detection failure. Fix: tier alerts by
+  business impact (which features are causally linked to the target vs incidental), and route
+  high-confidence/high-impact alerts to a separate, non-muted channel with an on-call rotation.
+
+---
+
+## Interview-Level Drills
+
+### Q5. Derive why PSI is always non-negative, and explain what it means for PSI to equal exactly 0.
+
+**Answer:** PSI = KL(P||Q) + KL(Q||P), and each KL term is non-negative by Gibbs' inequality:
+`KL(P||Q) = Σ P(i) ln(P(i)/Q(i)) ≥ 0`, with equality iff `P(i) = Q(i)` for all `i`. This follows
+from Jensen's inequality applied to the concave `ln` function: `-KL(P||Q) = Σ P(i) ln(Q(i)/P(i))
+≤ ln(Σ P(i)·Q(i)/P(i)) = ln(Σ Q(i)) = ln(1) = 0`, so `KL(P||Q) ≥ 0`. Since PSI is a sum of two
+such non-negative terms, PSI ≥ 0, with PSI = 0 iff the reference and current bucket proportions
+are identical in every bucket — the current distribution has drifted zero amount from training.
+In practice PSI is never exactly 0 with finite samples (sampling noise alone produces small
+positive PSI), which is why the 0.10 threshold exists — to separate "real drift" from
+"sampling noise mimicking drift."
+
+---
+
+### Q6. A feature has PSI = 0.05 (below the 0.10 "stable" threshold) every week for six months, but the *model's* AUC has dropped steadily. What are you missing?
+
+**Answer:** This is the signature of **concept drift without data drift** — `P(X)` (the input
+distribution measured by PSI) is stable, but `P(Y|X)` (the relationship between inputs and the
+true label) has changed. PSI, KS, and any input-only drift metric are structurally blind to
+this because they never look at labels. The fix is to monitor performance metrics that require
+ground truth (even if delayed) as a *separate, mandatory* signal — you cannot substitute input
+drift monitoring for label-based performance monitoring; they detect different failure modes
+(data drift vs concept drift, as covered in Q3 above) and a system that only tracks the former
+will report "all green" while the deployed model quietly gets worse.
+
+---
+
+### Q7. Your drift detector compares "this week" to "training data" using KS test and reports p < 0.001 for a feature whose mean shifted by only 0.02 standard deviations. Is this actionable?
+
+**Answer:** Not necessarily — this is the classic large-sample-size problem with null hypothesis
+significance testing. KS test power increases with sample size: with millions of production
+requests per week, even a trivially small, practically meaningless shift becomes "statistically
+significant" (p < 0.001) because the test has enormous power to detect any non-zero difference.
+The p-value answers "is there *any* detectable difference" — not "is the difference large enough
+to matter." The actionable question uses an *effect size* metric like PSI or the raw mean-shift-
+in-std-units (already logged in the `DataDriftDetector` code as `mean_shift`) with a business-
+relevant threshold, not the p-value in isolation. A shift of 0.02 std with PSI likely near 0.001
+should not page anyone regardless of how small the p-value is.
+
+---
+
+### Q8. What's the first thing you'd check if data-drift alerts fire for 35 of 40 monitored features simultaneously, all on the same day?
+
+**Answer:** A simultaneous, correlated shift across nearly all features is far more likely to be
+an **upstream pipeline or schema issue** than 35 independent real-world drifts happening at once
+— genuine drift (seasonality, market shift, user behavior change) typically affects a handful of
+causally-related features, not the entire feature set uniformly. First checks: (1) did an ETL
+job change (a join key, a timezone, a units conversion — e.g., a currency field silently switched
+from USD to local currency) that would shift *every* downstream numeric feature simultaneously;
+(2) did the reference/training data get reloaded or corrupted, making the comparison baseline
+wrong rather than the current data being wrong; (3) is today's data volume anomalously low
+(a partial data load can skew every feature's proportions). The diagnostic move is checking
+row counts and a couple of known-stable feature's raw values first — if a feature that "should
+never drift" (like `day_of_week` proportions, which should be close to uniform) also shows
+massive PSI, the bug is in the pipeline, not the world.
 
 ---
 

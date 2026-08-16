@@ -212,6 +212,194 @@ result = agent.run("What are the key differences between PyTorch and TensorFlow 
 
 ---
 
+## The Economics of Agent Loops: Deriving the Cost Curve
+
+The `Agent.run()` loop above looks innocent — it's a `while` loop that calls the API and
+appends messages. But look closely at line 170: `messages=self.messages`. Every single
+API call resends the **entire** conversation history so far, because the Messages API is
+stateless — the server has no memory of previous calls. This one fact drives the entire
+cost structure of production agents, and it is worth deriving precisely rather than
+hand-waving "context grows, so cost grows."
+
+### Derivation: why a naive N-turn loop costs O(N²) tokens, not O(N)
+
+Define:
+- `H_0` = the fixed prefix sent on every call: system prompt + tool schemas + the original
+  user query (this never shrinks).
+- `c` = the average number of *new* tokens added to history per completed turn (the
+  assistant's thought/tool-call text plus the tool's observation that gets appended).
+- `H_i` = total history size after turn `i` completes: `H_i = H_0 + i·c`.
+- `N` = total number of turns until the agent emits a final answer.
+
+The **input** (prompt) tokens billed on turn `i` are the *entire* history built up through
+the end of turn `i-1`, i.e. `H_{i-1}`, because that's what gets resent as the prompt for
+turn `i`. So the total prompt tokens billed across the whole session is:
+
+```
+Total_input = Σ (i=1 to N) H_{i-1}
+            = Σ (i=1 to N) [H_0 + (i-1)·c]
+            = N·H_0 + c · Σ (i=1 to N) (i-1)
+            = N·H_0 + c · [0 + 1 + 2 + ... + (N-1)]
+            = N·H_0 + c · N(N-1)/2
+```
+
+using the standard identity `Σ(k=0 to N-1) k = N(N-1)/2`. Expand the quadratic term:
+
+```
+Total_input = N·H_0 + (c/2)·N² − (c/2)·N
+```
+
+For large `N`, the `N²` term dominates both the `N·H_0` term and the `(c/2)·N` term, so:
+
+```
+Total_input = Θ(N²)   as N → ∞
+```
+
+This is the key insight: **each turn only adds a constant `c` tokens of genuinely new
+content, yet the total token bill grows quadratically in the number of turns**, because
+every one of those constant-size additions gets re-billed on every subsequent turn. A
+20-turn agent doesn't cost roughly 4x a 5-turn agent (linear) — it costs roughly 16x
+(quadratic), holding `c` and `H_0` fixed. This is precisely analogous to the classic
+"printing a growing array N times" analysis in algorithms: N operations each touching an
+O(N)-sized structure is O(N²) total work, even though each operation individually looks
+cheap.
+
+### Derivation: expected tool calls under per-step failure probability
+
+A second cost driver is unreliable tools. Suppose a single tool call succeeds
+independently with probability `p` on each attempt, and the agent retries the *same* step
+until it succeeds (rather than aborting). The number of attempts `X` until the first
+success follows a geometric distribution: `P(X = n) = p·(1-p)^(n-1)`. Its expectation is
+derived from first principles:
+
+```
+E[X] = Σ (n=1 to ∞) n · p · (1-p)^(n-1)
+```
+
+Let `q = 1-p`. Use the standard power-series trick: since `Σ(n=1 to ∞) n·q^(n-1) = 1/(1-q)²`
+(the derivative of the geometric series `Σ q^n = 1/(1-q)`), substitute:
+
+```
+E[X] = p · Σ (n=1 to ∞) n·q^(n-1) = p · 1/(1-q)² = p · 1/p² = 1/p
+```
+
+So the expected number of attempts for one step is `1/p`. If a task requires `k`
+*independent, sequential* steps, each retried locally until success, linearity of
+expectation gives:
+
+```
+E[total tool calls] = k / p
+```
+
+For `p = 0.9` and `k = 10`: `E = 10/0.9 ≈ 11.1` calls — barely more than the ideal 10.
+For `p = 0.5` and `k = 10`: `E = 10/0.5 = 20` calls — double the ideal, doubling both cost
+and wall-clock latency. This is why a tool's reliability isn't just a UX nicety — it's a
+direct multiplier on your agent's token bill.
+
+### Worked Example 1 — a 5-step agent loop, hand-computed
+
+Set up realistic numbers for a Claude Sonnet-class model priced at **$3 / MTok input,
+$15 / MTok output** (MTok = million tokens):
+
+- `H_0` (system prompt 500 + tool schemas 300 + user query 100) = **900 tokens**
+- Each turn: assistant thought + tool call ≈ 150 output tokens, tool observation ≈ 250
+  tokens appended to history → `c = 400 tokens/turn`
+- `N = 5` turns, then a final answer on turn 5 (kept at the same 150 output tokens for
+  simplicity)
+
+| Turn | Input tokens (= H_{i-1}) | Output tokens | History after turn (H_i) |
+|---|---|---|---|
+| 1 | 900 | 150 | 1,300 |
+| 2 | 1,300 | 150 | 1,700 |
+| 3 | 1,700 | 150 | 2,100 |
+| 4 | 2,100 | 150 | 2,500 |
+| 5 | 2,500 | 150 | 2,900 |
+
+Total input tokens = 900 + 1,300 + 1,700 + 2,100 + 2,500 = **8,500 tokens**
+Total output tokens = 5 × 150 = **750 tokens**
+
+Cost:
+```
+input_cost  = 8,500 / 1,000,000 × $3  = $0.0255
+output_cost =   750 / 1,000,000 × $15 = $0.01125
+TOTAL       = $0.03675
+```
+
+Now the "wasted resend" calculation: the amount of genuinely *unique* content ever
+produced is `H_5 = 2,900 tokens` (the final history size). But we paid to transmit
+**8,500 input tokens** across the 5 calls. The wasted fraction — tokens billed purely
+because old content got resent — is:
+
+```
+wasted = (8,500 − 2,900) / 8,500 = 5,600 / 8,500 ≈ 0.659 → 65.9% wasted
+```
+
+Nearly two-thirds of every dollar spent on input tokens in this 5-turn loop paid for
+re-transmitting content the model had already seen and paid for once before. That
+fraction only gets worse as `N` grows, per the O(N²) derivation above.
+
+### Worked Example 2 — an 18-turn loop with retries, parallel tool calls, and prompt caching
+
+Now a harder, more realistic case: an agent that (a) makes 6 ordinary sequential tool
+calls, (b) fires 3 tools **in parallel** in a single turn, (c) hits a flaky tool and
+retries it twice before succeeding, then (d) continues for 7 more ordinary turns and
+emits a final answer. Same pricing ($3/$15 per MTok), `H_0 = 900`.
+
+| Turns | Description | Increment added per turn (`c_i`) |
+|---|---|---|
+| 1–6 | ordinary tool calls | 400 each (150 out + 250 observation) |
+| 7 | 3 parallel tool calls in ONE model call | 200 out (3 tool_use blocks) + 750 obs (3×250) = 950 |
+| 8–9 | same tool retried twice, fails both times | 250 each (150 out + 100-token error) |
+| 10 | retry succeeds | 400 |
+| 11–17 | ordinary tool calls | 400 each |
+| 18 | final answer, no further tool call | 300 out, 0 observation |
+
+Running history `H_i` (cumulative): 900 → 1,300 → 1,700 → 2,100 → 2,500 → 2,900 → 3,300 →
+4,250 → 4,500 → 4,750 → 5,150 → 5,550 → 5,950 → 6,350 → 6,750 → 7,150 → 7,550 → 7,950.
+
+**Without caching:** summing `H_{i-1}` for all 18 turns gives total input tokens =
+**80,600**, and total output tokens = 6×150 + 200 + 150×3 + 7×150 + 300 = **2,900**.
+
+```
+input_cost  = 80,600 / 1e6 × $3  = $0.2418
+output_cost =  2,900 / 1e6 × $15 = $0.0435
+TOTAL (no caching) = $0.2853
+```
+
+**With prompt caching:** Anthropic's cache pricing charges a **write** at 1.25× the base
+input rate the first time a block of tokens is seen, and a **read** at 0.1× the base rate
+every time that cached block is reused unchanged. In this loop, each turn's input splits
+into "history already seen last turn" (a cache read) and "the increment added since last
+turn" (a cache write). Turn 1 is 100% write (nothing cached yet); turns 2–18 each read the
+previous turn's full history and write only that turn's new increment. Summing:
+
+```
+total cache-read tokens  = H_0 + H_1 + ... + H_16 = 72,650 tokens
+total cache-write tokens = c_0 + c_1 + ... + c_17  = H_17 = 7,950 tokens   (all unique content, written exactly once)
+
+read_cost  = 72,650 / 1e6 × (0.1 × $3)  = 72,650 / 1e6 × $0.3  = $0.021795
+write_cost =  7,950 / 1e6 × (1.25 × $3) =  7,950 / 1e6 × $3.75 = $0.0298125
+input_cost (cached) = $0.021795 + $0.0298125 ≈ $0.0516
+output_cost (unchanged — caching never applies to generated tokens) = $0.0435
+TOTAL (with caching) ≈ $0.0951
+```
+
+**Comparison:** $0.2853 → $0.0951 is a **~3.0x cost reduction** on this exact 18-turn
+session (the write charge still dominates early because the history is short-lived
+relative to how often each chunk gets reread; in longer sessions where old content is
+reread dozens more times before the task ends, the discount factor climbs toward the
+theoretical ~10x ceiling implied by the 0.1x read rate). Two more things this example
+makes concrete: the retry loop (turns 8–9) directly matches the geometric-distribution
+derivation above — 2 failures then a success is one realized draw from a geometric
+distribution, and with an observed 3 attempts for that step, an implied `p ≈ 1/3 ≈ 0.33`
+for that particular flaky tool; and the parallel-call turn (turn 7) shows that "3 tool
+calls" only costs **one** model call's worth of quadratic-history resending, not three —
+parallelizing independent tool calls within a turn is a strict cost win over doing them
+as 3 separate sequential turns (which would have added 2 extra rounds of full-history
+resend).
+
+---
+
 ## Memory Systems for Agents
 
 ### Short-term Memory — The Conversation Window
@@ -339,14 +527,111 @@ KEY INSIGHT:
 
 ---
 
+## Failure Modes & Production War Stories
+
+### War Story 1 — the infinite same-tool loop
+
+A coding agent was given "make the tests pass." It called `run_tests`, saw a
+`ModuleNotFoundError: No module named 'requests'`, and — instead of running `pip install
+requests` — called `run_tests` again with no changes. And again. Over a 40-minute
+session it called `run_tests` **47 times out of 52 total tool calls (90.4%)**. Each call
+resent the growing history (averaging ~3,300 input tokens by the end), so the wasted
+calls alone cost `47 × 3,300 / 1e6 × $3 ≈ $0.47` — small in isolation, but this pattern
+ran across ~600 sessions/day before anyone noticed, costing roughly $280/day for zero
+useful work. **Diagnosis:** a log query counting `(tool_name)` frequency per session
+flagged any session where one tool exceeded 50% of total calls. **Root cause:** the
+model's plan wasn't being invalidated by repeated identical failures — nothing in the
+loop told it "you already tried this exact thing and got the exact same error." **Fix:**
+added a repeated-call detector — hash `(tool_name, canonicalized_args)` and track the last
+5 calls; if the same hash appears 3+ times with an unchanged observation, inject a forced
+system message ("You have called this exact tool with these exact arguments 3 times and
+gotten the same error each time. Try a fundamentally different approach.") before letting
+the loop continue.
+
+### War Story 2 — a 214-turn runaway before the timeout caught it
+
+An autonomous file-organizing agent oscillated between `list_files` and `read_file`
+for **214 turns** because a stale cached directory listing kept referencing a file that
+had already been moved, so `read_file` failed, and the agent re-listed the directory,
+got the same stale cache entry, and tried again. `max_iterations` was set to 500 (too
+generous), so nothing stopped it until a separate wall-clock timeout fired at 214 turns.
+Cost: average 6,200 input tokens/turn × 214 turns = 1,326,800 input tokens (`$3.98`) plus
+~214 × 180 output tokens = 38,520 tokens (`$0.58`), **≈$4.56 for one session that produced
+nothing**. At 400 similar sessions/day (a real observed rate after a caching layer bug
+shipped), that's **$1,824/day** in pure waste. **Diagnosis:** a cost-per-session
+dashboard flagged any session above a $1.00 outlier threshold — this session was 4.5x
+the threshold. **Fix:** two independent controls, not one — `max_iterations` dropped to
+25 (matched to the 95th-percentile legitimate session length of ~18 turns) AND a hard
+per-session cost cap of $0.50 enforced server-side, killing the loop regardless of what
+the model itself believes about whether it's "almost done."
+
+### War Story 3 — tool schema ambiguity causing systematic misfires
+
+Two tools, `search_customers(query)` and `search_orders(query)`, were both described as
+"search for records matching query." On a 40-case eval set requiring order lookups, the
+model called `search_customers` instead of `search_orders` in **23 of 40 cases (57.5%
+misfire rate)** — worse than a coin flip toward the wrong tool. **Diagnosis:** logging
+`(query, tool_called, tool_that_should_have_been_called)` and building a 2x2 confusion
+matrix showed the errors weren't random — they clustered on queries containing both a
+customer name and an order concept ("orders from Jane Smith"), where the customer name
+token dominated the model's tool choice. **Fix:** rewrote both descriptions to be
+mutually exclusive with an explicit disambiguation rule ("use search_orders for anything
+about purchases, shipments, or order status, even if a customer name is present; use
+search_customers only for account/profile lookups") and added one example query to each
+schema's description. Re-running the same 40-case eval dropped the misfire rate to **3/40
+(7.5%)** — a 7.7x improvement from a schema-text change alone, no model or code change.
+
+### War Story 4 — context overflow and "lost in the middle"
+
+A 60-turn document-QA agent added ~800 tokens/turn to history, reaching 48,000 tokens by
+turn 60 — well inside a 200K-token context window, so nothing errored. Yet accuracy on
+probe questions like "what did the tool call at turn 12 return?" dropped from **92%
+correct for facts introduced in turns 1–20** to **61% correct for facts introduced in
+turns 40–60** even though the *later* facts were, if anything, more recent and should
+have been easier to recall. **Diagnosis:** injecting a probe question every 10 turns that
+referenced a specific fact from a known earlier turn, then bucketing recall accuracy by
+"position in context," revealed the classic lost-in-the-middle curve — high accuracy for
+the most recent ~10 turns and the very first turn (system prompt), a trough in the
+middle. **Root cause:** attention over long contexts isn't uniform; content stashed in
+the middle of a large prompt gets systematically under-weighted relative to content at
+the start or end, independent of whether it technically "fits." **Fix:** rolling
+summarization — every 10 turns, compress the oldest 10 turns into a ~200-token
+structured summary and splice it in place of the raw messages, capping effective history
+growth from 800 tokens/turn to roughly 20 tokens/turn amortized over a long session.
+Recall accuracy on the same probes recovered to **88%**.
+
+### War Story 5 — a race condition from parallel tool calls on shared state
+
+An inventory agent issued 4 parallel tool calls in a single turn:
+`update_inventory(sku=X, delta=-3)` four times for the same SKU (a bulk order split
+across 4 line items), each implemented as a read-then-write (`qty = get(sku); set(sku,
+qty - 3)`) over separate DB connections. Two of the four decrements were lost to a
+classic read-modify-write race, leaving inventory off by **6 units** (expected total
+delta -12, observed delta -6) in roughly **1 out of 150 parallel-batch turns (~0.7%)** —
+rare, but each incident silently corrupted real inventory data with no error thrown.
+**Diagnosis:** a nightly reconciliation job comparing the sum of all `delta` arguments
+issued in a batch against the actual before/after change in the database caught the
+mismatch. **Fix:** replaced the read-modify-write pattern with a single atomic SQL
+statement (`UPDATE inventory SET qty = qty - 3 WHERE sku = X`), and added a standing rule
+in the agent's tool-orchestration layer: **never allow two tool calls within the same
+parallel batch to write the same row or resource** — such calls get serialized
+automatically before execution rather than dispatched concurrently.
+
+---
+
 ## Summary
 
 - Agents = LLMs in a loop with tools, stopping when the task is done
 - ReAct: Think → Act → Observe → Think → ... → Final Answer
+- Because the Messages API is stateless, resending full history every turn makes a naive
+  N-turn loop's token cost grow as O(N²), not O(N) — derived above, and prompt caching
+  cuts the constant factor (~3x–10x observed) without changing the underlying quadratic
+  shape; only bounding history size (summarization) makes it O(N)
 - Short-term memory: conversation history (sliding window for long sessions)
 - Long-term memory: vector store of important past interactions (RAG on agent history)
 - Planning: create a step-by-step plan first, then execute
-- Keep agent tasks focused; add max_iterations as a safety net
+- Keep agent tasks focused; add max_iterations AND a hard cost cap as safety nets — a
+  single runaway session can cost dollars, and multiplies fast across concurrent sessions
 
 ---
 
@@ -392,6 +677,121 @@ function. "Tool use" is Anthropic's terminology; "function calling" is OpenAI's.
 the same pattern: define schema → model outputs structured call → you execute → return result.
 The model never executes code directly — it generates the specification, your application
 implements and runs the actual logic, and returns the result as context for the next step.
+
+---
+
+## Interview-Level Drills
+
+### D1. Derive why a naive N-turn agent loop's token cost grows as O(N²), even though each turn only adds a constant amount of new content.
+
+**Answer:** Let `H_0` be the fixed prefix (system prompt + tool schemas + initial query)
+and `c` be the average tokens added to history per completed turn. History after turn `i`
+is `H_i = H_0 + i·c`. Because the API is stateless, the input tokens billed on turn `i`
+equal the *entire* prior history, `H_{i-1}`. Total input tokens across `N` turns is
+`Σ(i=1 to N) H_{i-1} = Σ(i=1 to N) [H_0 + (i-1)c] = N·H_0 + c·Σ(i=1 to N)(i-1) = N·H_0 +
+c·N(N-1)/2`. Expanding, `Total = N·H_0 + (c/2)N² − (c/2)N`. As `N` grows, the `N²` term
+dominates the linear terms, so `Total = Θ(N²)`. The intuitive reason: each of the `N`
+calls is billed for an amount of content that itself grows linearly with how far into
+the session you are, so it's "N things, each O(N) sized" — the same shape as summing an
+arithmetic series, which is always quadratic. Concretely, in the 5-turn worked example in
+this lesson, only 2,900 tokens of content were ever *produced*, but 8,500 input tokens
+were *billed* — a 2.9x inflation factor that would grow further with more turns.
+
+---
+
+### D2. Derive the expected number of tool calls to complete a task made of k independent sequential steps, each of which succeeds with probability p on any given attempt (retried locally until success). What does this imply about chaining unreliable tools?
+
+**Answer:** For one step, the number of attempts until success is geometrically
+distributed: `P(X=n) = p(1-p)^(n-1)`, with expectation derived via the power-series
+identity `Σ(n=1 to ∞) n·q^(n-1) = 1/(1-q)²` for `q=1-p`: `E[X] = p·Σn·q^(n-1) = p/(1-q)² =
+p/p² = 1/p`. By linearity of expectation over `k` independent steps, `E[total calls] =
+k/p`. For `p=0.9, k=10`: `E=11.1` — a modest 11% overhead. For `p=0.5, k=10`: `E=20` — a
+full 2x overhead in cost and latency. The implication for chaining tools: reliability
+multiplies, not adds, into cost. Two tools at `p=0.9` chained give an effective step
+success rate that still costs `k/p` per tool locally-retried, but if failures require
+restarting the *entire chain from scratch* rather than retrying in place, the expected
+number of full restarts becomes `1/p^k`, which for `p=0.9, k=10` is `1/0.9^10 ≈ 2.87` — far
+worse than the 1.11x overhead of local retries. This is the quantitative argument for
+building checkpointed, step-level retry rather than task-level retry into agent
+orchestration.
+
+---
+
+### D3. Why do agents get stuck in infinite tool-call loops, and how would you detect this programmatically in production?
+
+**Answer:** The mechanism is that the agent's next action is re-derived from the message
+history at every turn, and if a tool's error message doesn't clearly signal "this
+approach is fundamentally wrong" (as opposed to "try again"), the model has no strong
+gradient pushing it away from repeating the same plausible-looking action — especially
+when the action is the "obviously correct" one from a shallow reading of the task (e.g.,
+"tests are failing" → "run the tests again"). Detection: maintain a rolling window of the
+last 5 or so `(tool_name, canonicalized_args)` tuples per session; if any tuple appears 3+
+times in that window with materially unchanged observations, flag a loop. A stricter
+variant also catches alternating cycles (A, B, A, B, ...) by checking for short periodic
+repeats, not just exact repeats. Once flagged, don't silently kill the session — inject
+an explicit corrective message naming the repeated action and forcing a different
+strategy, and only escalate to a hard abort if the loop persists after that
+intervention. In the war story in this lesson, a detector firing at repeat #3 (rather than
+waiting for the 47th identical call or the `max_iterations` hard cap) would have saved
+roughly 90% of the wasted iterations in that session.
+
+---
+
+### D4. What breaks when you scale an agent system from 1 to 1,000 concurrent sessions? Give at least three distinct failure surfaces with numbers.
+
+**Answer:** (1) **Rate limits:** if each active session issues roughly one API call every
+3 seconds during its loop, 1,000 concurrent sessions produce `1000/3 ≈ 333 requests/sec =
+20,000 requests/min` — 20x over a typical 1,000 req/min provider tier, causing cascading
+429 errors unless you add a request queue with backpressure and per-session pacing. (2)
+**Cost concentration from outliers:** if even 1% of sessions degrade into a 200+ turn
+runaway loop costing ~$4.50 each (as in the war story above), 1,000 sessions/day produces
+~10 runaway sessions/day = $45/day in pure waste that scales linearly with volume and is
+invisible in an average-cost metric — you need per-session cost caps, not just an
+aggregate budget alarm. (3) **Shared mutable state:** a tool implementation that reads
+then writes a shared resource (a DB row, an in-memory cache, a file) is invisible-safe at
+1 session but produces race conditions at scale — the inventory war story showed a ~0.7%
+corruption rate on parallel writes to the same row, which at 1,000 sessions/day times an
+average of a few parallel-write batches per session translates into dozens of
+silent data-corruption incidents per day if not fixed with atomic operations and
+write-serialization on shared keys.
+
+---
+
+### D5. An agent's cost per task spiked 10x overnight with no code changes. What's the first thing you check, and what are the top 3 likely root causes?
+
+**Answer:** First check: turns-per-session and input-tokens-per-turn, broken out from the
+aggregate $/day number — because a 10x cost spike from an O(N²) cost structure almost
+always maps to a change in *behavior* (more turns, or bigger context per turn), not a
+pricing change, and this is the cheapest single dashboard query to distinguish the two.
+Ranked root causes: **(1) most likely — an upstream tool started failing or timing out**,
+inflating average turns-per-session from, say, 6 to 60 (directly explaining a 10x jump
+given the quadratic cost curve, since cost scales roughly with `N²`); **(2) a prompt or
+tool-schema change introduced ambiguity** between two tools, causing the model to
+oscillate trying to disambiguate, which similarly inflates turn count without any pricing
+or traffic change; **(3) a shift in input data size** — e.g., users started attaching
+50-page documents instead of 5-page ones, inflating `H_0` and therefore every turn's
+resent history by roughly 10x even at a *normal* turn count. Because (1) and (2) show up
+as elevated turn counts and (3) shows up as elevated `H_0` with normal turn counts, the
+turns-per-session metric alone usually localizes which bucket you're in within minutes.
+
+---
+
+### D6. Does prompt caching change the O(N²) cost curve of an agent loop to O(N), or does it stay O(N²)? Prove your answer.
+
+**Answer:** It stays O(N²) in raw token-throughput terms, but with a much smaller
+constant. With caching, each turn's input splits into a cache *read* (previously seen
+history, priced at ~0.1x base rate) and a cache *write* (the increment new since last
+turn, priced at ~1.25x base rate). The read volume across the session is still `Σ(i=1 to
+N) H_{i-2}` — the same quadratic sum as the uncached case, just billed at a 0.1x
+multiplier instead of 1x. So cost becomes approximately `0.1·r·(c/2)N² + 1.25·r·H_N`
+instead of `r·(c/2)N²` — the dominant quadratic term shrinks by roughly 10x, but the shape
+is unchanged; doubling `N` still roughly quadruples the (now smaller) cost, it doesn't
+just double it. The 18-turn worked example in this lesson confirms this numerically: cost
+dropped from $0.2853 to $0.0951 (≈3x, not yet the full 10x ceiling because the session is
+short enough that write charges — which aren't discounted — still make up a large share).
+The only way to actually get to O(N) is to bound `H_i` itself with a constant cap, e.g.
+via the rolling-summarization fix in War Story 4, which caps effective per-turn growth
+instead of just discounting the price of resending an ever-growing history.
 
 ---
 
